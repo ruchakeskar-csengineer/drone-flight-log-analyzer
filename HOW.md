@@ -2,7 +2,7 @@
 
 **Status:** Draft v0.2, waiting for review | **Date:** 2026-12-20
 
-**What changed in v0.2:** a storage layer (SQLite), a YAML config file, hosting with Docker, CI on every push, and a privacy-first upload flow. New or changed parts: sections 1, 3 (config), 4, 5, 6, new section 7, and the glossary (now section 8).
+**What changed in v0.2:** a storage layer (SQLite), a TOML config file, per-user report lists with an owner admin view, a satellite-count GPS rule, hosting with Docker, CI on every push, and a privacy-first upload flow. New or changed parts: sections 1, 3 (config), 4, 5, 6, new section 7, and the glossary (now section 8).
 
 Items marked *(verify)* are not yet confirmed. **Milestone M1 is where we check every field name** by reading real logs with the official tools (see section 2.3).
 
@@ -31,18 +31,18 @@ Items marked *(verify)* are not yet confirmed. **Milestone M1 is where we check 
             │  PDF bytes + short summary
             ▼
  ┌──────────────────────┐  SQLite: saves report + summary, never the raw log
- │ 4. STORAGE layer     │  deletes reports older than the retention period
+ │ 4. STORAGE layer     │  per-user report lists; optional auto-delete
  └──────────┬───────────┘
             ▼
  ┌──────────────────────┐  Streamlit: privacy note, upload, fault list, map,
- │ 5. UI layer          │  PDF download, past reports with delete button
+ │ 5. UI layer          │  PDF download, my reports with delete, admin view
  └──────────────────────┘  and a command-line tool: fla analyze flight.bin
 ```
 
 **Rules:**
 - Data flows one way, from top to bottom.
 - The UI and the command line call the same functions. The command line does not need the storage layer; it writes the PDF to disk.
-- Thresholds and the retention period come from one config file (`config.yaml`) and are passed in. Detectors never hard-code them.
+- Thresholds and the retention period come from one config file (`config.toml`) and are passed in. Detectors never hard-code them.
 - **The raw log never reaches the storage layer.** It lives only in a temporary file that is deleted as soon as parsing ends, even if parsing fails.
 
 ## 2. Data model
@@ -90,27 +90,29 @@ Parsers produce this object for both formats. Detectors read only this object.
 Each detector has this signature:
 `detect_X(flight: NormalizedFlight, cfg: XConfig) -> list[Event]`
 
-Its `cfg` is a dataclass loaded from `config.yaml`. **YAML** is a plain-text settings format that allows `#` comments, so every threshold can carry a comment with its source or rationale. Example:
+Its `cfg` is a dataclass loaded from `config.toml`. **TOML** is a plain-text settings format that allows `#` comments, so every threshold can carry a comment with its source or rationale. Python 3.11+ reads it with the built-in `tomllib` module, so it adds **no new dependency** (chosen over YAML, which would need the PyYAML package). Example:
 
-```yaml
-gps_dropout:
-  min_duration_s: 1.0   # Source: HOW.md 3.1. Dropouts under ~1 s are usually harmless (to verify vs EKF GPS timeout).
-storage:
-  retention_days: 7     # Rationale: long enough to download the report, short enough to limit stored locations. Owner to confirm.
+```toml
+[gps_dropout]
+min_duration_s = 1.0  # Source: HOW.md 3.1. Dropouts under ~1 s are usually harmless (to verify vs EKF GPS timeout).
+min_sats = 6          # Source: project detection rules. Fewer satellites means a weaker position (to verify per firmware).
+
+[storage]
+retention_days = 0    # Owner decision 2026-12-20: keep reports until deleted. 0 = never auto-delete.
 ```
 
-*(Reading YAML in Python needs the PyYAML package, which is a new dependency. See open question 1 in ROADMAP.md.)* The detector also returns a status: **ran**, or **skipped** with a reason (for example, "no BAT messages"). A skipped check is never reported as a passed check.
+The detector also returns a status: **ran**, or **skipped** with a reason (for example, "no BAT messages"). A skipped check is never reported as a passed check.
 
 ### 3.1 GPS dropout
 
 | Item | Detail |
 |---|---|
 | **Input fields** | `gps.fix_type` (`GPS.Status` / `vehicle_gps_position.fix_type`), `gps.num_sats`, `gps.lat_deg`, `gps.lon_deg` |
-| **Detection rule** | Start an event when `fix_type < 3` (no 3D fix). End it when `fix_type >= 3` again. Keep events lasting at least `min_duration_s`. |
-| **Default threshold** | `min_duration_s = 1.0` |
-| **Why this value** | A 3D fix (position from at least four satellites) is what navigation needs. Dropouts under about 1 s are common and usually harmless because the navigation filter can coast briefly. This is a starting point; verify it against the EKF GPS-timeout behavior of the firmware version we test *(verify)*. |
+| **Detection rule** | Start an event when `fix_type < 3` (no 3D fix) **or** `num_sats < min_sats`. End it when both are fine again. Keep events lasting at least `min_duration_s`. Each event records which condition fired (`reason`: `fix_type`, `low_sats`, or both). |
+| **Default threshold** | `min_duration_s = 1.0` · `min_sats = 6` |
+| **Why this value** | A 3D fix (position from at least four satellites) is what navigation needs. The receiver can report a 3D fix with only 4–5 satellites, but the position is often poor, so the project rules also flag fewer than 6 satellites *(verify how each firmware's own GPS checks use satellite count)*. Dropouts under about 1 s are common and usually harmless because the navigation filter can coast briefly. This is a starting point; verify it against the EKF GPS-timeout behavior of the firmware version we test *(verify)*. |
 | **Severity** | low < 2 s · medium 2–10 s · high > 10 s. These are starting bands to tune with real flights. |
-| **Output fields** | `start_s`, `end_s`, `duration_s`, `severity`, last good `lat_deg` / `lon_deg` before the dropout, `flight_mode` at start, `min_num_sats` during the event |
+| **Output fields** | `start_s`, `end_s`, `duration_s`, `severity`, last good `lat_deg` / `lon_deg` before the dropout, `flight_mode` at start, `min_num_sats` during the event, `reason` |
 | **Known limitations** | GPS messages arrive at roughly 5–10 Hz *(verify)*, so timing is only accurate to about 0.1–0.2 s. The position is the **last known** fix, not the true position. The rule checks only the first GPS instance. A dropout may not affect flight, if the controller used another sensor. |
 
 ### 3.2 Battery sag
@@ -153,7 +155,7 @@ storage:
 | Timestamps go backwards, or large gaps | Sort rows. Record gaps above 1 s as warnings. | Warning list |
 | Zero messages for a detector's input | Detector returns skipped | "No GPS data, GPS check not run" |
 | Unexpected exception inside one detector | Catch it, log the traceback, run the other detectors | That check shows "error" in the report |
-| Upload larger than the size limit | Reject before parsing | "File too large: limit is N MB" (N set in `config.yaml`) |
+| Upload larger than the size limit | Reject before parsing | "File too large: limit is N MB" (N set in `config.toml`) |
 | Parsing fails on the hosted app | Delete the temporary raw file anyway | Readable error, never a raw traceback |
 | Database write fails | Still show the report and allow download; nothing half-saved | "Report shown but could not be saved" |
 
@@ -167,7 +169,7 @@ storage:
 | **2. Synthetic flights with known faults** | Full pipeline on realistic flights. A script writes faults at known times to `fixtures/synthetic/`. | Five GPS faults, three battery sags, two vibration bursts, plus one clean flight that must produce **zero** events. |
 | **3. One real sample log per format** | Parser runs on real data. Detectors run without error. Event count matches a hand-checked result. | One ArduPilot `.bin` and one PX4 `.ulg`, from public sample sets *(verify licensing and size before committing them)* |
 | **4. Parser mapping tests** | Parsed values match the official tool output (section 2.3) | Compare 5 random rows against `mavlogdump` / `ulog2csv` |
-| **5. Storage and privacy tests** | Raw log is never saved; retention deletes old reports; delete button removes a report | After a full upload run, the temp folder is empty and the database has no raw-log column. A report dated 8 days ago is removed when `retention_days = 7`. |
+| **5. Storage and privacy tests** | Raw log is never saved; a user only lists their own reports; delete removes a report; admin view needs the password; auto-delete only runs when `retention_days > 0` | After a full upload run, the temp folder is empty and the database has no raw-log column. User A's token never returns user B's reports. With `retention_days = 0`, a 1-year-old report is kept. |
 | **6. Integration test** | Full pipeline on a real sample log from `tests/data/` | Upload → parse → detect → PDF → save → list → delete |
 
 **Tolerances:** start time ±0.5 s, duration ±10%.
@@ -182,16 +184,17 @@ flight-log-analyzer/
 ├── README.md              (M8)
 ├── WHY.md  HOW.md  ROADMAP.md
 ├── pyproject.toml         dependencies, Python 3.11+
-├── config.yaml            thresholds, retention period, upload limit (every value has a comment)
 ├── Dockerfile             (M8) builds and runs the Streamlit app
 ├── .github/workflows/
 │   └── tests.yml          (M1) CI: runs pytest on every push
 ├── src/flight_log_analyzer/
 │   ├── models.py          NormalizedFlight, Event dataclasses
-│   ├── config.py          loads config.yaml into dataclasses
+│   ├── config/
+│   │   ├── config.toml    thresholds, retention, upload limit (every value has a comment)
+│   │   └── loader.py      loads config.toml into dataclasses
 │   ├── storage/
-│   │   └── reports_db.py  (M7) SQLite: save, list, delete, purge expired
-│   ├── parsers/
+│   │   └── reports_db.py  (M7) SQLite: save, list by user token, delete, optional purge
+│   ├── parser/
 │   │   ├── ardupilot.py   .bin via pymavlink
 │   │   └── px4.py         .ulg via pyulog
 │   ├── detectors/
@@ -202,7 +205,9 @@ flight-log-analyzer/
 │   │   ├── timeline.py
 │   │   ├── map.py         folium
 │   │   └── pdf.py         reportlab
-│   ├── ui/app.py          Streamlit (M7)
+│   ├── ui/
+│   │   ├── app.py         Streamlit upload page and "My reports" (M7)
+│   │   └── admin.py       owner-only view of all reports (M7)
 │   └── cli.py             command-line entry point
 ├── tests/
 │   ├── unit/
@@ -211,7 +216,7 @@ flight-log-analyzer/
 └── docs/                  screenshots, demo GIF
 ```
 
-*Note: the project instructions name the modules `parser/`, `detectors/`, `report/`, `ui/`, `config/`, `tests/`. This tree uses `parsers/` and a single `config.py`, and adds `storage/`. Owner to confirm the final names (open question 2 in ROADMAP.md).*
+*Module names follow the project instructions (`parser/`, `detectors/`, `report/`, `ui/`, `config/`, `tests/`), owner decision 2026-12-20. `storage/` is one extra module, needed for the SQLite reports.*
 
 ## 7. Storage, retention, and hosting (new in v0.2)
 
@@ -222,6 +227,7 @@ flight-log-analyzer/
 | Table `reports` column | Meaning |
 |---|---|
 | `id` | Random report ID (hard to guess) |
+| `owner_token` | The private browser token of the user who made it (section 7.3) |
 | `created_at` | When the report was made (UTC) |
 | `source_format`, `firmware_name`, `firmware_version`, `duration_s` | From `meta` |
 | `original_filename` | Name of the uploaded file, for the past-reports list |
@@ -233,13 +239,24 @@ There is **no column for the raw log**. A test checks this (section 5, layer 5).
 
 ### 7.2 Retention
 
-- `storage.retention_days` in `config.yaml` sets how long reports are kept.
-- Expired reports are deleted each time the app starts and each time a new report is saved. (A free tier may not offer scheduled jobs *(verify)*, so we clean up on these events instead of on a timer.)
-- The delete button removes one report right away.
+- **Owner decision (2026-12-20): keep reports until they are deleted.** `storage.retention_days = 0` in `config.toml` means no automatic deletion.
+- If a value above 0 is set later, expired reports are deleted each time the app starts and each time a new report is saved. (A free tier may not offer scheduled jobs *(verify)*, so we clean up on these events instead of on a timer.)
+- The delete button removes one report right away. Users can delete their own reports; the owner can delete any report from the admin view.
 
 ### 7.3 Who sees which past reports
 
-There are no accounts (WHY.md section 4). If every visitor saw one shared list, anyone could see other people's flight locations. **Proposed approach (owner to decide, open question 3):** each browser session only lists reports it created, and each report has a private link. This needs your approval before M7.
+**Owner decision (2026-12-20):** each user sees only their own reports; the owner sees all of them.
+
+**How users are told apart without accounts (plan, to verify in M7):**
+- On a user's first visit, the app makes a long random **token** (a secret string, for example from Python's built-in `secrets` module) and puts it in the page address as a query parameter, such as `?u=<token>`. Streamlit can read and set query parameters with `st.query_params` *(verify in the Streamlit version we pin)*.
+- Each saved report stores that token. The "My reports" list shows only reports with the same token.
+- The user is told to **bookmark this link**: it is their key to their reports. Anyone with the link can see those reports, and a lost link means the user can no longer find them (the owner still can).
+- A cookie would survive without a bookmark, but Streamlit has no built-in cookie writer, so it would need an extra package *(verify)*. Not chosen, since new dependencies need approval.
+
+**Admin view (owner only):**
+- A separate page lists every report, with download and delete.
+- It asks for a password that is stored as a **secret** on the host (an environment variable or Streamlit's secrets file *(verify per host)*), never in `config.toml` or the repo.
+- The privacy note tells users that the site owner can see all reports.
 
 ### 7.4 Hosting
 
@@ -276,8 +293,10 @@ There are no accounts (WHY.md section 4). If every visitor saw one shared list, 
 | **Timestamp (µs)** | Logs record time in microseconds since startup |
 | **Severity** | Our rating of an event as low, medium, or high. It is a guide, not a safety verdict. |
 | **SQLite** | A small database stored in one file, built into Python |
-| **Retention period** | How long a saved report is kept before it is deleted automatically |
-| **YAML** | A plain-text config format that allows `#` comments |
+| **Retention period** | How long a saved report is kept before it is deleted automatically (off by default here) |
+| **Token** | A long random string that acts as a private key, here to tell users apart without accounts |
+| **Query parameter** | The `?name=value` part at the end of a web address |
+| **TOML** | A plain-text config format that allows `#` comments; Python 3.11+ reads it with the built-in `tomllib` |
 | **Docker / container** | A way to package an app with everything it needs so it runs the same anywhere |
 | **CI (continuous integration)** | Automatic test runs on every push, here with GitHub Actions |
 | **Free tier** | A hosting plan that costs nothing but limits memory, CPU, and disk |

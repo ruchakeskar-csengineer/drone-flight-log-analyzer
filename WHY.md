@@ -2,7 +2,7 @@
 
 **Status:** Draft v0.2, waiting for review | **Owner:** Rucha Keskar | **Date:** 2026-12-20
 
-**What changed in v0.2:** the tool is now also **hosted online for public users** on a free tier. The hosted app keeps only the generated report and a short summary, never the raw log, and deletes reports after a retention period. See section 3 (point 4), section 4, and the new section 6.
+**What changed in v0.2:** the tool is now also **hosted online for public users** on a free tier. The hosted app keeps only the generated report and a short summary, never the raw log. Each user sees only their own reports and can delete them at any time; the owner can see all reports through an admin view. See section 3 (point 4), section 4, and the new section 6.
 
 Items marked *(verify)* are claims I could not confirm. Check them before we rely on them.
 
@@ -51,9 +51,9 @@ Existing tools overlap with this project. Be aware of this before we make claims
 1. **One tool for both formats.** `.bin` (ArduPilot) and `.ulg` (PX4) produce the same report, which helps teams flying mixed fleets.
 2. **A finding list, not just graphs.** Each event has a timestamp, duration, severity, and location, and fits on one PDF page.
 3. **Visible, configurable thresholds.** Every report states which thresholds were used.
-4. **Hosted for quick use, local for confidential logs.** Anyone can try it on the public website with no install. The hosted app **does not keep the raw log**: it keeps only the report and a short summary, and deletes them after a set retention period. Teams with confidential logs can still run the same open-source code on their own machine (or in Docker) and upload nothing.
+4. **Hosted for quick use, local for confidential logs.** Anyone can try it on the public website with no install. The hosted app **does not keep the raw log**: it keeps only the report and a short summary, which the user can delete at any time. Teams with confidential logs can still run the same open-source code on their own machine (or in Docker) and upload nothing.
 
-**Honest overlap:** If a team only uses ArduPilot, Mission Planner or the UAV Log Viewer may already be enough. PX4 Flight Review is also a hosted upload tool, so "hosted" alone is not a difference. We do not aim to beat these tools at interactive exploration. Our bet is automation, cross-firmware reports, a short retention policy, and the option to run locally. Success criterion S6 (section 5) tests this bet.
+**Honest overlap:** If a team only uses ArduPilot, Mission Planner or the UAV Log Viewer may already be enough. PX4 Flight Review is also a hosted upload tool, so "hosted" alone is not a difference. We do not aim to beat these tools at interactive exploration. Our bet is automation, cross-firmware reports, no raw-log storage, user-controlled deletion, and the option to run locally. Success criterion S6 (section 5) tests this bet.
 
 ## 4. Non-goals (what this project will NOT do)
 
@@ -79,7 +79,7 @@ Existing tools overlap with this project. Be aware of this before we make claims
 | S5 | Fast enough | Report for a 15-minute flight in under 30 s on a laptop | Timed script |
 | S6 | Useful to real users | 3 of 5 interviewed engineers say the report saves them time compared with their current process | Short interviews after M6 |
 | S7 | Adoption | 5 people outside the project run it on their own logs within 3 months of release | Issue and discussion activity, plus the count of reports created on the hosted app |
-| S8 | Privacy promise is kept | 0 raw log files remain on the server after a report is made. Reports older than the retention period are gone. | Automated tests (HOW.md section 5) |
+| S8 | Privacy promise is kept | 0 raw log files remain on the server after a report is made. A user never sees another user's reports. A deleted report is gone from the database. | Automated tests (HOW.md section 5) |
 
 *Thresholds in S4 and S5 are starting targets. We will adjust them after the first real-log tests. S5 is measured on a laptop; the free hosting tier may be slower (to verify in M8).*
 
@@ -92,14 +92,17 @@ Existing tools overlap with this project. Be aware of this before we make claims
 | Data | Stored? | For how long |
 |---|---|---|
 | Raw log file (`.bin` / `.ulg`) | **No.** Read, processed, then deleted. | Only while the report is being made |
-| Generated PDF report | Yes | Until the retention period ends, or the user deletes it |
+| Generated PDF report | Yes | Until the user (or the owner) deletes it |
 | Short summary (flight duration, firmware, event counts, event list with time, flight mode and location) | Yes | Same as the report |
 
-**Retention period** = how long a report is kept before automatic deletion. It is set in the config file, not hard-coded.
+**Retention period** = how long a report is kept before automatic deletion. Owner decision: reports are **kept until deleted** by default. The setting still lives in the config file (`retention_days = 0` means "never delete automatically"), so it can be turned on later without code changes.
+
+**Who sees which reports.** There are no accounts. Each user sees only the reports they created, told apart by a private browser link (HOW.md section 7.3). The owner can see all reports through a password-protected admin view.
 
 **Privacy note on the upload page.** Before uploading, the user sees a short note that says:
 - the raw log is not stored;
-- the report and summary are kept for the retention period, then deleted;
+- the report and summary are kept until you delete them, and **you can delete your reports at any time**;
+- only you (through your private link) and the site owner can see your reports;
 - the report **contains GPS locations** of the flight, so it can reveal where the drone flew;
 - users with confidential logs should run the tool locally instead.
 
