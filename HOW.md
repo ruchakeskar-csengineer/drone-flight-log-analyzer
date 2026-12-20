@@ -2,7 +2,7 @@
 
 **Status:** Draft v0.2, waiting for review | **Date:** 2026-12-20
 
-**What changed in v0.2:** a storage layer (SQLite), a TOML config file, per-user report lists with an owner admin view, a satellite-count GPS rule, hosting with Docker, CI on every push, and a privacy-first upload flow. New or changed parts: sections 1, 3 (config), 4, 5, 6, new section 7, and the glossary (now section 8).
+**What changed in v0.2:** a storage layer (SQLite), a TOML config file, Google sign-in, per-user report lists with an owner admin view, personalized PDFs ("Requested by" email and app name), a satellite-count GPS rule, hosting with Docker, CI on every push, and a privacy-first upload flow. New or changed parts: sections 1, 3 (config), 4, 5, 6, new section 7, and the glossary (now section 8).
 
 Items marked *(verify)* are not yet confirmed. **Milestone M1 is where we check every field name** by reading real logs with the official tools (see section 2.3).
 
@@ -35,7 +35,7 @@ Items marked *(verify)* are not yet confirmed. **Milestone M1 is where we check 
  └──────────┬───────────┘
             ▼
  ┌──────────────────────┐  Streamlit: privacy note, upload, fault list, map,
- │ 5. UI layer          │  PDF download, my reports with delete, admin view
+ │ 5. UI layer          │  Google sign-in, PDF download, my reports, admin
  └──────────────────────┘  and a command-line tool: fla analyze flight.bin
 ```
 
@@ -64,6 +64,7 @@ Parsers produce this object for both formats. Detectors read only this object.
 - A missing value is **NaN, never 0**. A 0 V reading looks like a dead battery and causes false alarms.
 - Rows are sorted by time. Duplicate or backwards timestamps are noted in `meta.warnings`.
 - Every **Event** has: `type`, `start_s`, `end_s`, `duration_s`, `severity` (low / medium / high), `lat_deg`, `lon_deg`, `flight_mode`, and `details` (a dictionary of detector-specific values).
+- Every **report** also carries `requested_by` (the signed-in user's email, or "local run" from the command line) and `app_name` (from `config.toml`, placeholder `[App name]`).
 
 ### 2.2 Field mapping (first draft)
 
@@ -169,7 +170,7 @@ The detector also returns a status: **ran**, or **skipped** with a reason (for e
 | **2. Synthetic flights with known faults** | Full pipeline on realistic flights. A script writes faults at known times to `fixtures/synthetic/`. | Five GPS faults, three battery sags, two vibration bursts, plus one clean flight that must produce **zero** events. |
 | **3. One real sample log per format** | Parser runs on real data. Detectors run without error. Event count matches a hand-checked result. | One ArduPilot `.bin` and one PX4 `.ulg`, from public sample sets *(verify licensing and size before committing them)* |
 | **4. Parser mapping tests** | Parsed values match the official tool output (section 2.3) | Compare 5 random rows against `mavlogdump` / `ulog2csv` |
-| **5. Storage and privacy tests** | Raw log is never saved; a user only lists their own reports; delete removes a report; admin view needs the password; auto-delete only runs when `retention_days > 0` | After a full upload run, the temp folder is empty and the database has no raw-log column. User A's token never returns user B's reports. With `retention_days = 0`, a 1-year-old report is kept. |
+| **5. Storage and privacy tests** | Raw log is never saved; a user only lists their own reports; delete removes a report; only the owner's email opens the admin view; the PDF shows the right "Requested by" email; auto-delete only runs when `retention_days > 0` | After a full upload run, the temp folder is empty and the database has no raw-log column. User A's email never returns user B's reports. Sign-in itself is mocked in tests (no real Google call). With `retention_days = 0`, a 1-year-old report is kept. |
 | **6. Integration test** | Full pipeline on a real sample log from `tests/data/` | Upload → parse → detect → PDF → save → list → delete |
 
 **Tolerances:** start time ±0.5 s, duration ±10%.
@@ -193,7 +194,7 @@ flight-log-analyzer/
 │   │   ├── config.toml    thresholds, retention, upload limit (every value has a comment)
 │   │   └── loader.py      loads config.toml into dataclasses
 │   ├── storage/
-│   │   └── reports_db.py  (M7) SQLite: save, list by user token, delete, optional purge
+│   │   └── reports_db.py  (M7) SQLite: save, list by user email, delete, optional purge
 │   ├── parser/
 │   │   ├── ardupilot.py   .bin via pymavlink
 │   │   └── px4.py         .ulg via pyulog
@@ -227,7 +228,7 @@ flight-log-analyzer/
 | Table `reports` column | Meaning |
 |---|---|
 | `id` | Random report ID (hard to guess) |
-| `owner_token` | The private browser token of the user who made it (section 7.3) |
+| `user_email` | Google email of the user who requested it (section 7.3). Also printed in the PDF. |
 | `created_at` | When the report was made (UTC) |
 | `source_format`, `firmware_name`, `firmware_version`, `duration_s` | From `meta` |
 | `original_filename` | Name of the uploaded file, for the past-reports list |
@@ -247,16 +248,19 @@ There is **no column for the raw log**. A test checks this (section 5, layer 5).
 
 **Owner decision (2026-12-20):** each user sees only their own reports; the owner sees all of them.
 
-**How users are told apart without accounts (plan, to verify in M7):**
-- On a user's first visit, the app makes a long random **token** (a secret string, for example from Python's built-in `secrets` module) and puts it in the page address as a query parameter, such as `?u=<token>`. Streamlit can read and set query parameters with `st.query_params` *(verify in the Streamlit version we pin)*.
-- Each saved report stores that token. The "My reports" list shows only reports with the same token.
-- The user is told to **bookmark this link**: it is their key to their reports. Anyone with the link can see those reports, and a lost link means the user can no longer find them (the owner still can).
-- A cookie would survive without a bookmark, but Streamlit has no built-in cookie writer, so it would need an extra package *(verify)*. Not chosen, since new dependencies need approval.
+**Owner decision (2026-12-20, update):** users sign in with their **Google account**. This replaces the earlier private-link plan.
+
+**How sign-in works (plan, to verify in M7):**
+- **OpenID Connect (OIDC)** is the standard behind "Sign in with Google": Google checks the user's password and tells our app who they are (email and name). We never see or store passwords.
+- Streamlit has built-in sign-in functions for this *(verify exact names and setup in the Streamlit docs for the version we pin)*. They need Streamlit's `auth` extra, which installs **Authlib** and **httpx** (checked on PyPI, 2026-12-20). *(approved by the owner 2026-12-20: Streamlit's `auth` extra, which adds the Authlib and httpx packages, installed in M7, not before)*
+- We register the app in Google Cloud Console to get a **client ID** and **client secret**. These are stored as host secrets, never in `config.toml` or the repo.
+- After sign-in, every saved report stores the user's email. "My reports" shows only reports with that email.
+- The PDF header shows "Requested by: <email>" and "Generated by: [App name]".
 
 **Admin view (owner only):**
-- A separate page lists every report, with download and delete.
-- It asks for a password that is stored as a **secret** on the host (an environment variable or Streamlit's secrets file *(verify per host)*), never in `config.toml` or the repo.
-- The privacy note tells users that the site owner can see all reports.
+- A separate page lists every report with its requesting email, with download and delete.
+- It opens only when the signed-in email matches the owner email stored as a host secret *(verify per host)*.
+- The privacy note tells users that the owner can access all stored reports.
 
 ### 7.4 Hosting
 
@@ -294,8 +298,9 @@ There is **no column for the raw log**. A test checks this (section 5, layer 5).
 | **Severity** | Our rating of an event as low, medium, or high. It is a guide, not a safety verdict. |
 | **SQLite** | A small database stored in one file, built into Python |
 | **Retention period** | How long a saved report is kept before it is deleted automatically (off by default here) |
-| **Token** | A long random string that acts as a private key, here to tell users apart without accounts |
-| **Query parameter** | The `?name=value` part at the end of a web address |
+| **OpenID Connect (OIDC) / OAuth** | The standard way a site lets you "Sign in with Google" without seeing your password |
+| **Client ID / client secret** | The app's own ID and password with Google; kept secret on the host |
+| **Personal data** | Information that identifies a person, such as an email address |
 | **TOML** | A plain-text config format that allows `#` comments; Python 3.11+ reads it with the built-in `tomllib` |
 | **Docker / container** | A way to package an app with everything it needs so it runs the same anywhere |
 | **CI (continuous integration)** | Automatic test runs on every push, here with GitHub Actions |
