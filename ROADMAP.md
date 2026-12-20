@@ -17,15 +17,15 @@ Each milestone is done only when **every item in its "Done when" list is checked
 Goal: print the messages the detectors need, from one real log of each format.
 
 **Done when:**
-- [ ] `fla dump sample.bin` prints the `GPS`, `BAT`, `VIBE`, and `MODE` messages with counts and time range
-- [ ] `fla dump sample.ulg` prints `vehicle_gps_position`, `battery_status`, `sensor_combined`, and `vehicle_status`
-- [ ] The field mapping table in HOW.md section 2.2 is checked against `mavlogdump` and `ulog2csv` output for 5 random rows per log, and every *(verify)* mark is resolved or noted
-- [ ] A truncated file gives a clear "partial log" warning, not a traceback (one test)
-- [ ] A non-log file gives a clear error (one test)
-- [ ] One public sample log per format is stored in `tests/data/`, with its source and license noted for the README **(v0.2)**
-- [ ] `config/config.toml` exists and loads into dataclasses (built-in `tomllib`); every value has a source or rationale comment **(v0.2)**
-- [ ] CI (GitHub Actions) runs `pytest` on every push and passes **(v0.2)**
-- [ ] `pytest` passes for the parser tests
+- [x] `fla dump sample.bin` prints the `GPS`, `BAT`, `VIBE`, and `MODE` messages with counts and time range
+- [x] `fla dump sample.ulg` prints `vehicle_gps_position`, `battery_status`, `sensor_combined`, and `vehicle_status`
+- [x] The field mapping table in HOW.md section 2.2 is checked against `mavlogdump` and `ulog2csv` output for 5 random rows per log, and every *(verify)* mark is resolved or noted
+- [x] A truncated file gives a clear "partial log" warning, not a traceback (one test)
+- [x] A non-log file gives a clear error (one test)
+- [x] One public sample log per format is stored in `tests/data/`, with its source and license noted for the README **(v0.2)**
+- [x] `config/config.toml` exists and loads into dataclasses (built-in `tomllib`); every value has a source or rationale comment **(v0.2)**
+- [ ] CI (GitHub Actions) runs `pytest` on every push and passes **(v0.2)** (workflow written; not yet run on GitHub)
+- [x] `pytest` passes for the parser tests
 
 ### M2: GPS dropout detector with tests (2 days)
 

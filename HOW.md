@@ -66,25 +66,29 @@ Parsers produce this object for both formats. Detectors read only this object.
 - Every **Event** has: `type`, `start_s`, `end_s`, `duration_s`, `severity` (low / medium / high), `lat_deg`, `lon_deg`, `flight_mode`, and `details` (a dictionary of detector-specific values).
 - Every **report** also carries `requested_by` (the signed-in user's email, or "local run" from the command line) and `app_name` (from `config.toml`, placeholder `[App name]`).
 
-### 2.2 Field mapping (first draft)
+### 2.2 Field mapping (checked in M1)
+
+Checked on 2026-12-20 against three public logs in `tests/data/`: ArduPlane 3.8.2-dev (`.bin`), PX4 v1.11.2 on real hardware, and PX4 v1.15.0 in the simulator. **Verified** means the field exists with that name and unit in those logs. Other firmware versions are still *(verify)*.
 
 | Normalized field | ArduPilot `.bin` (message.field) | PX4 `.ulg` (topic.field) |
 |---|---|---|
-| `gps.fix_type` | `GPS.Status` *(verify)* | `vehicle_gps_position.fix_type` *(verify)* |
-| `gps.num_sats` | `GPS.NSats` *(verify)* | `vehicle_gps_position.satellites_used` *(verify)* |
-| `gps.lat_deg` | `GPS.Lat` (already degrees) *(verify)* | `vehicle_gps_position.lat` ÷ 1e7 *(verify)* |
-| `gps.lon_deg` | `GPS.Lng` *(verify)* | `vehicle_gps_position.lon` ÷ 1e7 *(verify)* |
-| `gps.alt_m` | `GPS.Alt` *(verify)* | `vehicle_gps_position.alt` ÷ 1000 (stored in mm) *(verify)* |
-| `battery.voltage_v` | `BAT.Volt` *(verify)* | `battery_status.voltage_v` *(verify)* |
-| `battery.current_a` | `BAT.Curr` *(verify)* | `battery_status.current_a` *(verify)* |
-| `vibration.*` | `VIBE.VibeX`, `VibeY`, `VibeZ`, `Clip0`–`Clip2` *(verify)* | Not logged directly. Computed from `sensor_combined.accelerometer_m_s2` (see 3.3) *(verify)* |
-| `modes.mode_name` | `MODE.Mode` *(verify)* | `vehicle_status.nav_state`, mapped with a lookup table *(verify)* |
+| `gps.fix_type` | `GPS.Status`, 3 = 3D fix. **Verified** | `vehicle_gps_position.fix_type`, 3 = 3D fix. **Verified** (1.11, 1.15) |
+| `gps.num_sats` | `GPS.NSats`. **Verified** | `vehicle_gps_position.satellites_used`. **Verified** (1.11, 1.15) |
+| `gps.lat_deg` | `GPS.Lat`, already degrees (pymavlink scales it). **Verified** | 1.11: `lat` integer ÷ 1e7. 1.15: renamed `latitude_deg`, float degrees. **Verified**. The rename version is between 1.11 and 1.15 *(verify exact version)*. |
+| `gps.lon_deg` | `GPS.Lng`, degrees. **Verified** | 1.11: `lon` ÷ 1e7. 1.15: `longitude_deg`. **Verified** |
+| `gps.alt_m` | `GPS.Alt`, metres. **Verified** | 1.11: `alt` integer millimetres ÷ 1000. 1.15: `altitude_msl_m`, metres. **Verified** |
+| `battery.voltage_v` | `BAT.Volt`. **Verified** (3.8.2; newer versions add a battery instance field *(verify)*) | `battery_status.voltage_v`. **Verified**. Two batteries appear as instances 0 and 1. |
+| `battery.current_a` | `BAT.Curr`. **Verified** | `battery_status.current_a`. **Verified**. The simulator log shows -1.0, probably meaning "not measured" *(verify)*. |
+| `vibration.*` | `VIBE.VibeX`, `VibeY`, `VibeZ`, `Clip0`–`Clip2`. **Verified** (3.8.2; newer versions add an IMU instance field *(verify)*) | Not logged directly. `sensor_combined.accelerometer_m_s2[0..2]` **verified**. `vehicle_imu_status.accel_vibration_metric` also exists in both PX4 logs; what it measures is *(verify)*. |
+| `modes.mode_name` | `MODE.Mode` is a **number**, not a name. **Verified**. pymavlink decodes it using the vehicle type (plane mode 0 = MANUAL, verified). | `vehicle_status.nav_state`, a number. **Verified** that it exists; the number-to-name table is *(verify)*. |
 
-### 2.3 How we verify the table (M1 task)
+### 2.3 How we verified the table (M1)
 
-- **ArduPilot:** run `mavlogdump.py --types GPS,BAT,VIBE,MODE sample.bin` (part of pymavlink) and compare the output with our parser for 5 random rows.
-- **PX4:** run `ulog_info sample.ulg` and `ulog2csv sample.ulg` (both part of pyulog) and compare the same way.
-- If a field name differs, we update this table, not the code guess.
+- **ArduPilot:** `tests/parser/test_mapping.py` runs `mavlogdump.py --types <MSG> --format json` (part of pymavlink) and compares 5 random rows of `GPS`, `BAT`, `VIBE` and `MODE` with our reader.
+- **PX4:** the same test runs `ulog2csv` (part of pyulog) and compares 5 random rows of the four detector topics.
+- Both tools use the same libraries as our readers, so the check proves our readers pass values through unchanged. It does not prove the logged values are physically correct.
+- If a field name differs in a new log, we update this table, not the code guess.
+- Some PX4 topics have a first record stamped before the log start (seen in both PX4 logs), so their times show as negative. This is most likely the last value published before logging began *(verify)*.
 
 ## 3. Detectors
 
@@ -150,7 +154,7 @@ The detector also returns a status: **ran**, or **skipped** with a reason (for e
 | Situation | What the code does | What the user sees |
 |---|---|---|
 | Truncated or corrupt file | Keep all data read before the error. Record a warning with the last good timestamp. | "Partial log: data until 312 s; file ended unexpectedly." |
-| Not a flight log | Check file header bytes before parsing *(verify exact header bytes for each format)* | Clear error message, no crash |
+| Not a flight log | Check file header bytes before parsing: `.ulg` starts with `ULog\x01\x12\x35`, `.bin` with `A3 95 80` (verified in the pyulog and pymavlink sources, M1) | Clear error message, no crash |
 | Required message missing (for example no `BAT`) | Detector returns **skipped** with reason | "Battery check skipped: no BAT messages in this log" |
 | Unsupported firmware version | Parse best-effort. Mark the version as untested in `meta`. | Warning banner on the report |
 | Timestamps go backwards, or large gaps | Sort rows. Record gaps above 1 s as warnings. | Warning list |
@@ -212,6 +216,7 @@ flight-log-analyzer/
 │   └── cli.py             command-line entry point
 ├── tests/
 │   ├── unit/
+│   ├── parser/            reader tests on the sample logs, incl. the M1 mapping check
 │   ├── synthetic/         generator script + faults.json (expected answers)
 │   └── data/              public sample logs (sources in README), or a download script if too large
 └── docs/                  screenshots, demo GIF

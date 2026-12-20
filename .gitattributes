@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Flight logs are binary: never convert line endings inside them
+*.bin binary
+*.BIN binary
+*.ulg binary

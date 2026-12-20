@@ -1,0 +1,49 @@
+"""Log readers. Format-specific code lives only in this package (HOW.md section 1)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pyulog import ULogException
+
+from . import ardupilot, px4
+from .common import (
+    FORMAT_ARDUPILOT,
+    FORMAT_PX4,
+    FlightLogError,
+    LogSummary,
+    MessageSummary,
+    NotAFlightLogError,
+    detect_format,
+)
+
+
+def summarize_log(path: Path | str) -> LogSummary:
+    """Detect the log format from its first bytes and summarize it.
+
+    Raises:
+        NotAFlightLogError: the file is neither a .bin nor a .ulg log.
+        FlightLogError: the log library could not read the file.
+        FileNotFoundError: the file does not exist.
+    """
+    fmt = detect_format(path)
+    try:
+        if fmt == FORMAT_PX4:
+            return px4.summarize(path)
+        return ardupilot.summarize(path)
+    except ULogException as exc:
+        raise FlightLogError(f"Could not read {Path(path).name}: {exc}") from exc
+
+
+__all__ = [
+    "FORMAT_ARDUPILOT",
+    "FORMAT_PX4",
+    "FlightLogError",
+    "LogSummary",
+    "MessageSummary",
+    "NotAFlightLogError",
+    "ardupilot",
+    "detect_format",
+    "px4",
+    "summarize_log",
+]

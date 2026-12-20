@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flight-log-analyzer"
+version = "0.1.0"
+description = "Reads PX4 (.ulg) and ArduPilot (.bin) flight logs and flags GPS dropouts, battery sag and vibration spikes."
+readme = "README.md"
+requires-python = ">=3.11"
+# Versions tested in M1: pymavlink 2.4.50, pyulog 1.4.0.
+dependencies = [
+    "pymavlink>=2.4.50,<3",
+    "pyulog>=1.4,<2",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+fla = "flight_log_analyzer.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"flight_log_analyzer.config" = ["config.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
