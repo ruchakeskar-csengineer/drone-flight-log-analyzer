@@ -1,0 +1,57 @@
+# Settings for the flight-log analyzer.
+# Every value has a comment giving its source or rationale.
+# "(to verify)" means the value is a starting point that still needs checking
+# against firmware docs or real flights. Detectors read these values; they
+# never hard-code their own. See HOW.md section 3.
+
+[gps_dropout]
+# HOW.md 3.1: a 3D fix is what navigation needs. Fix type below this = dropout.
+# Scale used by both firmwares in M1 samples: 3 = 3D fix (ArduPilot GPS.Status,
+# PX4 vehicle_gps_position.fix_type). Verified in the M1 sample logs only.
+min_fix_type = 3
+# Project detection rules: fewer satellites than this = dropout, even with a 3D fix
+# (to verify how each firmware's own GPS checks use satellite count).
+min_sats = 6
+# HOW.md 3.1: dropouts shorter than ~1 s are common and usually harmless because
+# the navigation filter coasts briefly (to verify vs the EKF GPS-timeout behavior).
+min_duration_s = 1.0
+# HOW.md 3.1 severity bands: low < 2 s, medium 2-10 s, high > 10 s.
+# Starting bands, to tune with real flights.
+severity_medium_s = 2.0
+severity_high_s = 10.0
+
+[battery_sag]
+# HOW.md 3.2: 3.5 V per cell is a common LiPo low-voltage cutoff under load
+# (to verify against the pack's datasheet; packs differ).
+low_cell_v = 3.5
+# HOW.md 3.2: severity "high" below this per-cell voltage (to verify).
+critical_cell_v = 3.3
+# HOW.md 3.2: ignore readings below this current, to filter sensor noise on the ground.
+min_current_a = 2.0
+# HOW.md 3.2: low voltage must last this long to count (Rule A).
+min_duration_s = 2.0
+# HOW.md 3.2 Rule B: a per-cell drop this large within sag_window_s is flagged.
+# A guess for "too large a drop at steady current"; to verify with a bench test.
+sag_drop_cell_v = 0.3
+sag_window_s = 2.0
+
+[vibration]
+# HOW.md 3.3: ArduPilot guidance treats VIBE below ~30 m/s^2 as acceptable
+# (to verify against the current ArduPilot wiki).
+threshold_m_s2 = 30.0
+# HOW.md 3.3: above ~60 m/s^2 is a problem, so severity "high" (to verify, same source).
+high_m_s2 = 60.0
+# HOW.md 3.3: ignore single-sample noise; must last at least this long.
+min_duration_s = 0.5
+
+[storage]
+# Owner decision 2026-12-20 (HOW.md 7.2): keep reports until deleted. 0 = never auto-delete.
+retention_days = 0
+
+[upload]
+# ROADMAP M7: example limit; re-check against the free host's limit in M8.
+max_upload_mb = 100
+
+[report]
+# Owner decision 2026-12-20: app name printed in the PDF. Name not chosen yet.
+app_name = "[App name]"
