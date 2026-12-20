@@ -1,21 +1,24 @@
 # HOW: Architecture, Data Model, Detectors, Testing
 
-**Status:** Draft v0.1, waiting for review | **Date:** 2026-11-01
+**Status:** Draft v0.2, waiting for review | **Date:** 2026-12-20
+
+**What changed in v0.2:** a storage layer (SQLite), a YAML config file, hosting with Docker, CI on every push, and a privacy-first upload flow. New or changed parts: sections 1, 3 (config), 4, 5, 6, new section 7, and the glossary (now section 8).
 
 Items marked *(verify)* are not yet confirmed. **Milestone M1 is where we check every field name** by reading real logs with the official tools (see section 2.3).
 
 ---
 
-## 1. Architecture: four layers
+## 1. Architecture: five layers
 
 ```
-  flight.bin  or  flight.ulg
+  flight.bin  or  flight.ulg   (uploaded; held in a temporary file only)
         │
         ▼
  ┌──────────────────────┐  Format-specific code lives ONLY here
  │ 1. PARSER layer      │  pymavlink (.bin) · pyulog (.ulg)
  └──────────┬───────────┘
             │  NormalizedFlight  (same shape for both formats)
+            │  → temporary raw file is deleted here
             ▼
  ┌──────────────────────┐  Never sees file formats
  │ 2. DETECTOR layer    │  gps_dropout · battery_sag · vibration_spike
@@ -25,16 +28,22 @@ Items marked *(verify)* are not yet confirmed. **Milestone M1 is where we check 
  ┌──────────────────────┐  Timeline · map (folium) · PDF (reportlab)
  │ 3. REPORT layer      │
  └──────────┬───────────┘
+            │  PDF bytes + short summary
             ▼
- ┌──────────────────────┐  Streamlit upload page (M7)
- │ 4. UI layer          │  and a command-line tool: fla analyze flight.bin
- └──────────────────────┘
+ ┌──────────────────────┐  SQLite: saves report + summary, never the raw log
+ │ 4. STORAGE layer     │  deletes reports older than the retention period
+ └──────────┬───────────┘
+            ▼
+ ┌──────────────────────┐  Streamlit: privacy note, upload, fault list, map,
+ │ 5. UI layer          │  PDF download, past reports with delete button
+ └──────────────────────┘  and a command-line tool: fla analyze flight.bin
 ```
 
 **Rules:**
 - Data flows one way, from top to bottom.
-- The UI and the command line call the same functions.
-- Thresholds come from a config file and are passed in. Detectors never hard-code them.
+- The UI and the command line call the same functions. The command line does not need the storage layer; it writes the PDF to disk.
+- Thresholds and the retention period come from one config file (`config.yaml`) and are passed in. Detectors never hard-code them.
+- **The raw log never reaches the storage layer.** It lives only in a temporary file that is deleted as soon as parsing ends, even if parsing fails.
 
 ## 2. Data model
 
@@ -81,7 +90,16 @@ Parsers produce this object for both formats. Detectors read only this object.
 Each detector has this signature:
 `detect_X(flight: NormalizedFlight, cfg: XConfig) -> list[Event]`
 
-Its `cfg` is a dataclass loaded from `config.toml`. The detector also returns a status: **ran**, or **skipped** with a reason (for example, "no BAT messages"). A skipped check is never reported as a passed check.
+Its `cfg` is a dataclass loaded from `config.yaml`. **YAML** is a plain-text settings format that allows `#` comments, so every threshold can carry a comment with its source or rationale. Example:
+
+```yaml
+gps_dropout:
+  min_duration_s: 1.0   # Source: HOW.md 3.1. Dropouts under ~1 s are usually harmless (to verify vs EKF GPS timeout).
+storage:
+  retention_days: 7     # Rationale: long enough to download the report, short enough to limit stored locations. Owner to confirm.
+```
+
+*(Reading YAML in Python needs the PyYAML package, which is a new dependency. See open question 1 in ROADMAP.md.)* The detector also returns a status: **ran**, or **skipped** with a reason (for example, "no BAT messages"). A skipped check is never reported as a passed check.
 
 ### 3.1 GPS dropout
 
@@ -135,6 +153,9 @@ Its `cfg` is a dataclass loaded from `config.toml`. The detector also returns a 
 | Timestamps go backwards, or large gaps | Sort rows. Record gaps above 1 s as warnings. | Warning list |
 | Zero messages for a detector's input | Detector returns skipped | "No GPS data, GPS check not run" |
 | Unexpected exception inside one detector | Catch it, log the traceback, run the other detectors | That check shows "error" in the report |
+| Upload larger than the size limit | Reject before parsing | "File too large: limit is N MB" (N set in `config.yaml`) |
+| Parsing fails on the hosted app | Delete the temporary raw file anyway | Readable error, never a raw traceback |
+| Database write fails | Still show the report and allow download; nothing half-saved | "Report shown but could not be saved" |
 
 **Golden rule:** A skipped or failed check must never look like a passed check.
 
@@ -146,9 +167,13 @@ Its `cfg` is a dataclass loaded from `config.toml`. The detector also returns a 
 | **2. Synthetic flights with known faults** | Full pipeline on realistic flights. A script writes faults at known times to `fixtures/synthetic/`. | Five GPS faults, three battery sags, two vibration bursts, plus one clean flight that must produce **zero** events. |
 | **3. One real sample log per format** | Parser runs on real data. Detectors run without error. Event count matches a hand-checked result. | One ArduPilot `.bin` and one PX4 `.ulg`, from public sample sets *(verify licensing and size before committing them)* |
 | **4. Parser mapping tests** | Parsed values match the official tool output (section 2.3) | Compare 5 random rows against `mavlogdump` / `ulog2csv` |
+| **5. Storage and privacy tests** | Raw log is never saved; retention deletes old reports; delete button removes a report | After a full upload run, the temp folder is empty and the database has no raw-log column. A report dated 8 days ago is removed when `retention_days = 7`. |
+| **6. Integration test** | Full pipeline on a real sample log from `tests/data/` | Upload → parse → detect → PDF → save → list → delete |
 
 **Tolerances:** start time ±0.5 s, duration ±10%.
-**Tool:** pytest. Runs locally in M2 onward. GitHub Actions is a stretch goal.
+**Tool:** pytest. Runs locally and in **CI on every push** from M1 onward. **CI (continuous integration)** means a service, here GitHub Actions, that runs the tests automatically each time code is pushed.
+
+**Sample logs:** public logs stored in `tests/data/`, with the source and license of each written in the README.
 
 ## 6. Folder structure
 
@@ -157,10 +182,15 @@ flight-log-analyzer/
 ├── README.md              (M8)
 ├── WHY.md  HOW.md  ROADMAP.md
 ├── pyproject.toml         dependencies, Python 3.11+
-├── config.toml            default thresholds (every value has a comment)
+├── config.yaml            thresholds, retention period, upload limit (every value has a comment)
+├── Dockerfile             (M8) builds and runs the Streamlit app
+├── .github/workflows/
+│   └── tests.yml          (M1) CI: runs pytest on every push
 ├── src/flight_log_analyzer/
 │   ├── models.py          NormalizedFlight, Event dataclasses
-│   ├── config.py          loads config.toml into dataclasses
+│   ├── config.py          loads config.yaml into dataclasses
+│   ├── storage/
+│   │   └── reports_db.py  (M7) SQLite: save, list, delete, purge expired
 │   ├── parsers/
 │   │   ├── ardupilot.py   .bin via pymavlink
 │   │   └── px4.py         .ulg via pyulog
@@ -177,11 +207,47 @@ flight-log-analyzer/
 ├── tests/
 │   ├── unit/
 │   ├── synthetic/         generator script + faults.json (expected answers)
-│   └── real/              sample logs, or a download script if too large
+│   └── data/              public sample logs (sources in README), or a download script if too large
 └── docs/                  screenshots, demo GIF
 ```
 
-## 7. Glossary (for beginners)
+*Note: the project instructions name the modules `parser/`, `detectors/`, `report/`, `ui/`, `config/`, `tests/`. This tree uses `parsers/` and a single `config.py`, and adds `storage/`. Owner to confirm the final names (open question 2 in ROADMAP.md).*
+
+## 7. Storage, retention, and hosting (new in v0.2)
+
+### 7.1 What is saved (SQLite)
+
+**SQLite** is a small database that lives in one file and is built into Python (`sqlite3` module), so it adds no dependency.
+
+| Table `reports` column | Meaning |
+|---|---|
+| `id` | Random report ID (hard to guess) |
+| `created_at` | When the report was made (UTC) |
+| `source_format`, `firmware_name`, `firmware_version`, `duration_s` | From `meta` |
+| `original_filename` | Name of the uploaded file, for the past-reports list |
+| `event_counts` | Number of GPS, battery, and vibration events |
+| `events_json` | The fault list: type, time, duration, severity, flight mode, location |
+| `pdf` | The PDF report (stored as bytes) |
+
+There is **no column for the raw log**. A test checks this (section 5, layer 5).
+
+### 7.2 Retention
+
+- `storage.retention_days` in `config.yaml` sets how long reports are kept.
+- Expired reports are deleted each time the app starts and each time a new report is saved. (A free tier may not offer scheduled jobs *(verify)*, so we clean up on these events instead of on a timer.)
+- The delete button removes one report right away.
+
+### 7.3 Who sees which past reports
+
+There are no accounts (WHY.md section 4). If every visitor saw one shared list, anyone could see other people's flight locations. **Proposed approach (owner to decide, open question 3):** each browser session only lists reports it created, and each report has a private link. This needs your approval before M7.
+
+### 7.4 Hosting
+
+- **Dockerfile:** a recipe that packages Python, the libraries, and the app into a **container** (a self-contained box that runs the same way on any machine). It lets anyone run the app locally with one command, and some free hosts run Docker directly.
+- **Free tier options to compare in M8:** Streamlit Community Cloud, Hugging Face Spaces (Docker). Memory, upload size, sleep behavior, and whether files on disk survive a restart are all *(verify)*.
+- **Risk:** on many free tiers the disk is **ephemeral** (wiped when the app restarts or redeploys) *(verify per host)*. If so, the SQLite file and past reports would disappear on restart. We document this in the README rather than add paid storage.
+
+## 8. Glossary (for beginners)
 
 | Term | Plain-English meaning |
 |---|---|
@@ -209,3 +275,10 @@ flight-log-analyzer/
 | **Flight mode** | The drone's current behavior, such as Stabilize, Loiter, Auto, or RTL (return to launch) |
 | **Timestamp (µs)** | Logs record time in microseconds since startup |
 | **Severity** | Our rating of an event as low, medium, or high. It is a guide, not a safety verdict. |
+| **SQLite** | A small database stored in one file, built into Python |
+| **Retention period** | How long a saved report is kept before it is deleted automatically |
+| **YAML** | A plain-text config format that allows `#` comments |
+| **Docker / container** | A way to package an app with everything it needs so it runs the same anywhere |
+| **CI (continuous integration)** | Automatic test runs on every push, here with GitHub Actions |
+| **Free tier** | A hosting plan that costs nothing but limits memory, CPU, and disk |
+| **Ephemeral disk** | Storage that is wiped when the app restarts |

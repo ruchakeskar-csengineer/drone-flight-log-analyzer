@@ -1,6 +1,8 @@
 # WHY: Drone Flight-Log Analyzer
 
-**Status:** Draft v0.1, waiting for review | **Owner:** Rucha Keskar | **Date:** 2026-11-01
+**Status:** Draft v0.2, waiting for review | **Owner:** Rucha Keskar | **Date:** 2026-12-20
+
+**What changed in v0.2:** the tool is now also **hosted online for public users** on a free tier. The hosted app keeps only the generated report and a short summary, never the raw log, and deletes reports after a retention period. See section 3 (point 4), section 4, and the new section 6.
 
 Items marked *(verify)* are claims I could not confirm. Check them before we rely on them.
 
@@ -49,9 +51,9 @@ Existing tools overlap with this project. Be aware of this before we make claims
 1. **One tool for both formats.** `.bin` (ArduPilot) and `.ulg` (PX4) produce the same report, which helps teams flying mixed fleets.
 2. **A finding list, not just graphs.** Each event has a timestamp, duration, severity, and location, and fits on one PDF page.
 3. **Visible, configurable thresholds.** Every report states which thresholds were used.
-4. **Offline and open source.** Teams can analyze confidential logs without uploading them to a website.
+4. **Hosted for quick use, local for confidential logs.** Anyone can try it on the public website with no install. The hosted app **does not keep the raw log**: it keeps only the report and a short summary, and deletes them after a set retention period. Teams with confidential logs can still run the same open-source code on their own machine (or in Docker) and upload nothing.
 
-**Honest overlap:** If a team only uses ArduPilot, Mission Planner or the UAV Log Viewer may already be enough. We do not aim to beat them at interactive exploration. Our bet is automation, cross-firmware reports, and offline use. Success criterion S6 (section 5) tests this bet.
+**Honest overlap:** If a team only uses ArduPilot, Mission Planner or the UAV Log Viewer may already be enough. PX4 Flight Review is also a hosted upload tool, so "hosted" alone is not a difference. We do not aim to beat these tools at interactive exploration. Our bet is automation, cross-firmware reports, a short retention policy, and the option to run locally. Success criterion S6 (section 5) tests this bet.
 
 ## 4. Non-goals (what this project will NOT do)
 
@@ -62,7 +64,9 @@ Existing tools overlap with this project. Be aware of this before we make claims
 - **No machine learning in the MVP.** Isolation Forest is a stretch goal only.
 - **No safety or regulatory certification.** Reports are for engineering review.
 - **No other formats in the MVP** (for example `.tlog`, plain-text logs, or DJI logs).
-- **No accounts, cloud storage, or database** in the MVP.
+- **No user accounts or logins** in the MVP. (Changed in v0.2: the hosted app now has a small database. See section 6.)
+- **No storage of raw logs.** The uploaded `.bin` or `.ulg` file is processed and then discarded. Only the report and a short summary are saved.
+- **No paid hosting or external cloud storage** (such as S3) in the MVP. Everything runs on a free hosting tier.
 
 ## 5. Success criteria
 
@@ -74,6 +78,29 @@ Existing tools overlap with this project. Be aware of this before we make claims
 | S4 | Few false alarms | 0 events on clean synthetic flights. At most 2 events per 10-minute real flight at default thresholds. | Clean and real sample logs |
 | S5 | Fast enough | Report for a 15-minute flight in under 30 s on a laptop | Timed script |
 | S6 | Useful to real users | 3 of 5 interviewed engineers say the report saves them time compared with their current process | Short interviews after M6 |
-| S7 | Adoption | 5 people outside the project run it on their own logs within 3 months of release | Issue and discussion activity |
+| S7 | Adoption | 5 people outside the project run it on their own logs within 3 months of release | Issue and discussion activity, plus the count of reports created on the hosted app |
+| S8 | Privacy promise is kept | 0 raw log files remain on the server after a report is made. Reports older than the retention period are gone. | Automated tests (HOW.md section 5) |
 
-*Thresholds in S4 and S5 are starting targets. We will adjust them after the first real-log tests.*
+*Thresholds in S4 and S5 are starting targets. We will adjust them after the first real-log tests. S5 is measured on a laptop; the free hosting tier may be slower (to verify in M8).*
+
+## 6. Hosting and privacy (new in v0.2)
+
+**Hosting** means running the app on a server so anyone can open it from a browser link. We use a **free tier**, which means limited memory, CPU, and disk (exact limits to verify in M8).
+
+**What the hosted app stores:**
+
+| Data | Stored? | For how long |
+|---|---|---|
+| Raw log file (`.bin` / `.ulg`) | **No.** Read, processed, then deleted. | Only while the report is being made |
+| Generated PDF report | Yes | Until the retention period ends, or the user deletes it |
+| Short summary (flight duration, firmware, event counts, event list with time, flight mode and location) | Yes | Same as the report |
+
+**Retention period** = how long a report is kept before automatic deletion. It is set in the config file, not hard-coded.
+
+**Privacy note on the upload page.** Before uploading, the user sees a short note that says:
+- the raw log is not stored;
+- the report and summary are kept for the retention period, then deleted;
+- the report **contains GPS locations** of the flight, so it can reveal where the drone flew;
+- users with confidential logs should run the tool locally instead.
+
+**Honest limits:** this is a portfolio project, not a production service. We make no uptime or security guarantees, and the README will say so.
