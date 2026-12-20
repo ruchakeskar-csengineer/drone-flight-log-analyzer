@@ -1,21 +1,24 @@
 # HOW: Architecture, Data Model, Detectors, Testing
 
-**Status:** Draft v0.1, waiting for review | **Date:** 2026-11-01
+**Status:** Draft v0.2, waiting for review | **Date:** 2026-12-20
+
+**What changed in v0.2:** a storage layer (SQLite), a TOML config file, Google sign-in, per-user report lists with an owner admin view, personalized PDFs ("Requested by" email and app name), a satellite-count GPS rule, hosting with Docker, CI on every push, and a privacy-first upload flow. New or changed parts: sections 1, 3 (config), 4, 5, 6, new section 7, and the glossary (now section 8).
 
 Items marked *(verify)* are not yet confirmed. **Milestone M1 is where we check every field name** by reading real logs with the official tools (see section 2.3).
 
 ---
 
-## 1. Architecture: four layers
+## 1. Architecture: five layers
 
 ```
-  flight.bin  or  flight.ulg
+  flight.bin  or  flight.ulg   (uploaded; held in a temporary file only)
         │
         ▼
  ┌──────────────────────┐  Format-specific code lives ONLY here
  │ 1. PARSER layer      │  pymavlink (.bin) · pyulog (.ulg)
  └──────────┬───────────┘
             │  NormalizedFlight  (same shape for both formats)
+            │  → temporary raw file is deleted here
             ▼
  ┌──────────────────────┐  Never sees file formats
  │ 2. DETECTOR layer    │  gps_dropout · battery_sag · vibration_spike
@@ -25,16 +28,22 @@ Items marked *(verify)* are not yet confirmed. **Milestone M1 is where we check 
  ┌──────────────────────┐  Timeline · map (folium) · PDF (reportlab)
  │ 3. REPORT layer      │
  └──────────┬───────────┘
+            │  PDF bytes + short summary
             ▼
- ┌──────────────────────┐  Streamlit upload page (M7)
- │ 4. UI layer          │  and a command-line tool: fla analyze flight.bin
- └──────────────────────┘
+ ┌──────────────────────┐  SQLite: saves report + summary, never the raw log
+ │ 4. STORAGE layer     │  per-user report lists; optional auto-delete
+ └──────────┬───────────┘
+            ▼
+ ┌──────────────────────┐  Streamlit: privacy note, upload, fault list, map,
+ │ 5. UI layer          │  Google sign-in, PDF download, my reports, admin
+ └──────────────────────┘  and a command-line tool: fla analyze flight.bin
 ```
 
 **Rules:**
 - Data flows one way, from top to bottom.
-- The UI and the command line call the same functions.
-- Thresholds come from a config file and are passed in. Detectors never hard-code them.
+- The UI and the command line call the same functions. The command line does not need the storage layer; it writes the PDF to disk.
+- Thresholds and the retention period come from one config file (`config.toml`) and are passed in. Detectors never hard-code them.
+- **The raw log never reaches the storage layer.** It lives only in a temporary file that is deleted as soon as parsing ends, even if parsing fails.
 
 ## 2. Data model
 
@@ -55,6 +64,7 @@ Parsers produce this object for both formats. Detectors read only this object.
 - A missing value is **NaN, never 0**. A 0 V reading looks like a dead battery and causes false alarms.
 - Rows are sorted by time. Duplicate or backwards timestamps are noted in `meta.warnings`.
 - Every **Event** has: `type`, `start_s`, `end_s`, `duration_s`, `severity` (low / medium / high), `lat_deg`, `lon_deg`, `flight_mode`, and `details` (a dictionary of detector-specific values).
+- Every **report** also carries `requested_by` (the signed-in user's email, or "local run" from the command line) and `app_name` (from `config.toml`, placeholder `[App name]`).
 
 ### 2.2 Field mapping (first draft)
 
@@ -81,18 +91,29 @@ Parsers produce this object for both formats. Detectors read only this object.
 Each detector has this signature:
 `detect_X(flight: NormalizedFlight, cfg: XConfig) -> list[Event]`
 
-Its `cfg` is a dataclass loaded from `config.toml`. The detector also returns a status: **ran**, or **skipped** with a reason (for example, "no BAT messages"). A skipped check is never reported as a passed check.
+Its `cfg` is a dataclass loaded from `config.toml`. **TOML** is a plain-text settings format that allows `#` comments, so every threshold can carry a comment with its source or rationale. Python 3.11+ reads it with the built-in `tomllib` module, so it adds **no new dependency** (chosen over YAML, which would need the PyYAML package). Example:
+
+```toml
+[gps_dropout]
+min_duration_s = 1.0  # Source: HOW.md 3.1. Dropouts under ~1 s are usually harmless (to verify vs EKF GPS timeout).
+min_sats = 6          # Source: project detection rules. Fewer satellites means a weaker position (to verify per firmware).
+
+[storage]
+retention_days = 0    # Owner decision 2026-12-20: keep reports until deleted. 0 = never auto-delete.
+```
+
+The detector also returns a status: **ran**, or **skipped** with a reason (for example, "no BAT messages"). A skipped check is never reported as a passed check.
 
 ### 3.1 GPS dropout
 
 | Item | Detail |
 |---|---|
 | **Input fields** | `gps.fix_type` (`GPS.Status` / `vehicle_gps_position.fix_type`), `gps.num_sats`, `gps.lat_deg`, `gps.lon_deg` |
-| **Detection rule** | Start an event when `fix_type < 3` (no 3D fix). End it when `fix_type >= 3` again. Keep events lasting at least `min_duration_s`. |
-| **Default threshold** | `min_duration_s = 1.0` |
-| **Why this value** | A 3D fix (position from at least four satellites) is what navigation needs. Dropouts under about 1 s are common and usually harmless because the navigation filter can coast briefly. This is a starting point; verify it against the EKF GPS-timeout behavior of the firmware version we test *(verify)*. |
+| **Detection rule** | Start an event when `fix_type < 3` (no 3D fix) **or** `num_sats < min_sats`. End it when both are fine again. Keep events lasting at least `min_duration_s`. Each event records which condition fired (`reason`: `fix_type`, `low_sats`, or both). |
+| **Default threshold** | `min_duration_s = 1.0` · `min_sats = 6` |
+| **Why this value** | A 3D fix (position from at least four satellites) is what navigation needs. The receiver can report a 3D fix with only 4–5 satellites, but the position is often poor, so the project rules also flag fewer than 6 satellites *(verify how each firmware's own GPS checks use satellite count)*. Dropouts under about 1 s are common and usually harmless because the navigation filter can coast briefly. This is a starting point; verify it against the EKF GPS-timeout behavior of the firmware version we test *(verify)*. |
 | **Severity** | low < 2 s · medium 2–10 s · high > 10 s. These are starting bands to tune with real flights. |
-| **Output fields** | `start_s`, `end_s`, `duration_s`, `severity`, last good `lat_deg` / `lon_deg` before the dropout, `flight_mode` at start, `min_num_sats` during the event |
+| **Output fields** | `start_s`, `end_s`, `duration_s`, `severity`, last good `lat_deg` / `lon_deg` before the dropout, `flight_mode` at start, `min_num_sats` during the event, `reason` |
 | **Known limitations** | GPS messages arrive at roughly 5–10 Hz *(verify)*, so timing is only accurate to about 0.1–0.2 s. The position is the **last known** fix, not the true position. The rule checks only the first GPS instance. A dropout may not affect flight, if the controller used another sensor. |
 
 ### 3.2 Battery sag
@@ -135,6 +156,9 @@ Its `cfg` is a dataclass loaded from `config.toml`. The detector also returns a 
 | Timestamps go backwards, or large gaps | Sort rows. Record gaps above 1 s as warnings. | Warning list |
 | Zero messages for a detector's input | Detector returns skipped | "No GPS data, GPS check not run" |
 | Unexpected exception inside one detector | Catch it, log the traceback, run the other detectors | That check shows "error" in the report |
+| Upload larger than the size limit | Reject before parsing | "File too large: limit is N MB" (N set in `config.toml`) |
+| Parsing fails on the hosted app | Delete the temporary raw file anyway | Readable error, never a raw traceback |
+| Database write fails | Still show the report and allow download; nothing half-saved | "Report shown but could not be saved" |
 
 **Golden rule:** A skipped or failed check must never look like a passed check.
 
@@ -146,9 +170,13 @@ Its `cfg` is a dataclass loaded from `config.toml`. The detector also returns a 
 | **2. Synthetic flights with known faults** | Full pipeline on realistic flights. A script writes faults at known times to `fixtures/synthetic/`. | Five GPS faults, three battery sags, two vibration bursts, plus one clean flight that must produce **zero** events. |
 | **3. One real sample log per format** | Parser runs on real data. Detectors run without error. Event count matches a hand-checked result. | One ArduPilot `.bin` and one PX4 `.ulg`, from public sample sets *(verify licensing and size before committing them)* |
 | **4. Parser mapping tests** | Parsed values match the official tool output (section 2.3) | Compare 5 random rows against `mavlogdump` / `ulog2csv` |
+| **5. Storage and privacy tests** | Raw log is never saved; a user only lists their own reports; delete removes a report; only the owner's email opens the admin view; the PDF shows the right "Requested by" email; auto-delete only runs when `retention_days > 0` | After a full upload run, the temp folder is empty and the database has no raw-log column. User A's email never returns user B's reports. Sign-in itself is mocked in tests (no real Google call). With `retention_days = 0`, a 1-year-old report is kept. |
+| **6. Integration test** | Full pipeline on a real sample log from `tests/data/` | Upload → parse → detect → PDF → save → list → delete |
 
 **Tolerances:** start time ±0.5 s, duration ±10%.
-**Tool:** pytest. Runs locally in M2 onward. GitHub Actions is a stretch goal.
+**Tool:** pytest. Runs locally and in **CI on every push** from M1 onward. **CI (continuous integration)** means a service, here GitHub Actions, that runs the tests automatically each time code is pushed.
+
+**Sample logs:** public logs stored in `tests/data/`, with the source and license of each written in the README.
 
 ## 6. Folder structure
 
@@ -157,11 +185,17 @@ flight-log-analyzer/
 ├── README.md              (M8)
 ├── WHY.md  HOW.md  ROADMAP.md
 ├── pyproject.toml         dependencies, Python 3.11+
-├── config.toml            default thresholds (every value has a comment)
+├── Dockerfile             (M8) builds and runs the Streamlit app
+├── .github/workflows/
+│   └── tests.yml          (M1) CI: runs pytest on every push
 ├── src/flight_log_analyzer/
 │   ├── models.py          NormalizedFlight, Event dataclasses
-│   ├── config.py          loads config.toml into dataclasses
-│   ├── parsers/
+│   ├── config/
+│   │   ├── config.toml    thresholds, retention, upload limit (every value has a comment)
+│   │   └── loader.py      loads config.toml into dataclasses
+│   ├── storage/
+│   │   └── reports_db.py  (M7) SQLite: save, list by user email, delete, optional purge
+│   ├── parser/
 │   │   ├── ardupilot.py   .bin via pymavlink
 │   │   └── px4.py         .ulg via pyulog
 │   ├── detectors/
@@ -172,16 +206,69 @@ flight-log-analyzer/
 │   │   ├── timeline.py
 │   │   ├── map.py         folium
 │   │   └── pdf.py         reportlab
-│   ├── ui/app.py          Streamlit (M7)
+│   ├── ui/
+│   │   ├── app.py         Streamlit upload page and "My reports" (M7)
+│   │   └── admin.py       owner-only view of all reports (M7)
 │   └── cli.py             command-line entry point
 ├── tests/
 │   ├── unit/
 │   ├── synthetic/         generator script + faults.json (expected answers)
-│   └── real/              sample logs, or a download script if too large
+│   └── data/              public sample logs (sources in README), or a download script if too large
 └── docs/                  screenshots, demo GIF
 ```
 
-## 7. Glossary (for beginners)
+*Module names follow the project instructions (`parser/`, `detectors/`, `report/`, `ui/`, `config/`, `tests/`), owner decision 2026-12-20. `storage/` is one extra module, needed for the SQLite reports.*
+
+## 7. Storage, retention, and hosting (new in v0.2)
+
+### 7.1 What is saved (SQLite)
+
+**SQLite** is a small database that lives in one file and is built into Python (`sqlite3` module), so it adds no dependency.
+
+| Table `reports` column | Meaning |
+|---|---|
+| `id` | Random report ID (hard to guess) |
+| `user_email` | Google email of the user who requested it (section 7.3). Also printed in the PDF. |
+| `created_at` | When the report was made (UTC) |
+| `source_format`, `firmware_name`, `firmware_version`, `duration_s` | From `meta` |
+| `original_filename` | Name of the uploaded file, for the past-reports list |
+| `event_counts` | Number of GPS, battery, and vibration events |
+| `events_json` | The fault list: type, time, duration, severity, flight mode, location |
+| `pdf` | The PDF report (stored as bytes) |
+
+There is **no column for the raw log**. A test checks this (section 5, layer 5).
+
+### 7.2 Retention
+
+- **Owner decision (2026-12-20): keep reports until they are deleted.** `storage.retention_days = 0` in `config.toml` means no automatic deletion.
+- If a value above 0 is set later, expired reports are deleted each time the app starts and each time a new report is saved. (A free tier may not offer scheduled jobs *(verify)*, so we clean up on these events instead of on a timer.)
+- The delete button removes one report right away. Users can delete their own reports; the owner can delete any report from the admin view.
+
+### 7.3 Who sees which past reports
+
+**Owner decision (2026-12-20):** each user sees only their own reports; the owner sees all of them.
+
+**Owner decision (2026-12-20, update):** users sign in with their **Google account**. This replaces the earlier private-link plan.
+
+**How sign-in works (plan, to verify in M7):**
+- **OpenID Connect (OIDC)** is the standard behind "Sign in with Google": Google checks the user's password and tells our app who they are (email and name). We never see or store passwords.
+- Streamlit has built-in sign-in functions for this *(verify exact names and setup in the Streamlit docs for the version we pin)*. They need Streamlit's `auth` extra, which installs **Authlib** and **httpx** (checked on PyPI, 2026-12-20). *(approved by the owner 2026-12-20: Streamlit's `auth` extra, which adds the Authlib and httpx packages, installed in M7, not before)*
+- We register the app in Google Cloud Console to get a **client ID** and **client secret**. These are stored as host secrets, never in `config.toml` or the repo.
+- After sign-in, every saved report stores the user's email. "My reports" shows only reports with that email.
+- The PDF header shows "Requested by: <email>" and "Generated by: [App name]".
+
+**Admin view (owner only):**
+- A separate page lists every report with its requesting email, with download and delete.
+- It opens only when the signed-in email matches the owner email stored as a host secret *(verify per host)*.
+- The privacy note tells users that the owner can access all stored reports.
+
+### 7.4 Hosting
+
+- **Dockerfile:** a recipe that packages Python, the libraries, and the app into a **container** (a self-contained box that runs the same way on any machine). It lets anyone run the app locally with one command, and some free hosts run Docker directly.
+- **Free tier options to compare in M8:** Streamlit Community Cloud, Hugging Face Spaces (Docker). Memory, upload size, sleep behavior, and whether files on disk survive a restart are all *(verify)*.
+- **Risk:** on many free tiers the disk is **ephemeral** (wiped when the app restarts or redeploys) *(verify per host)*. If so, the SQLite file and past reports would disappear on restart. We document this in the README rather than add paid storage.
+
+## 8. Glossary (for beginners)
 
 | Term | Plain-English meaning |
 |---|---|
@@ -209,3 +296,13 @@ flight-log-analyzer/
 | **Flight mode** | The drone's current behavior, such as Stabilize, Loiter, Auto, or RTL (return to launch) |
 | **Timestamp (µs)** | Logs record time in microseconds since startup |
 | **Severity** | Our rating of an event as low, medium, or high. It is a guide, not a safety verdict. |
+| **SQLite** | A small database stored in one file, built into Python |
+| **Retention period** | How long a saved report is kept before it is deleted automatically (off by default here) |
+| **OpenID Connect (OIDC) / OAuth** | The standard way a site lets you "Sign in with Google" without seeing your password |
+| **Client ID / client secret** | The app's own ID and password with Google; kept secret on the host |
+| **Personal data** | Information that identifies a person, such as an email address |
+| **TOML** | A plain-text config format that allows `#` comments; Python 3.11+ reads it with the built-in `tomllib` |
+| **Docker / container** | A way to package an app with everything it needs so it runs the same anywhere |
+| **CI (continuous integration)** | Automatic test runs on every push, here with GitHub Actions |
+| **Free tier** | A hosting plan that costs nothing but limits memory, CPU, and disk |
+| **Ephemeral disk** | Storage that is wiped when the app restarts |
