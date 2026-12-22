@@ -54,6 +54,7 @@ class LogSummary:
     duration_s: float
     messages: dict[str, MessageSummary]
     missing: list[str]
+    log_start_us: int | None = None  # raw time that t_s = 0 stands for
     partial: bool = False
     warnings: list[str] = field(default_factory=list)
 

@@ -54,12 +54,14 @@ Parsers produce this object for both formats. Detectors read only this object.
 | Table | Columns (SI units) | Notes |
 |---|---|---|
 | `meta` | source_format, firmware_name, firmware_version, vehicle_type, duration_s, warnings[] | Warnings record anything skipped |
-| `gps` | t_s, fix_type, num_sats, lat_deg, lon_deg, alt_m, hdop | Fix type on one shared 0-6 scale |
-| `battery` | t_s, battery_id, voltage_v, current_a | One row per sample per battery |
-| `vibration` | t_s, vib_x, vib_y, vib_z (m/s²), clip_count | Vibration per axis |
+| `gps` | t_s, fix_type, num_sats, lat_deg, lon_deg, alt_m, hdop | Fix type 0-6 means the same in both formats; PX4 can also log 8 = extrapolated (section 3.1) |
+| `battery` | t_s, battery_id, voltage_v, current_a, cell_count | One row per sample per battery. `battery_id` counts from 1 in both formats. `cell_count` is empty if the log does not give it |
+| `vibration` | t_s, imu, vib_x, vib_y, vib_z (m/s²), clip_count | Vibration levels per axis, as logged by ArduPilot. `imu` counts from 1. Empty for PX4 |
+| `accel` | t_s, x, y, z (m/s²), clipped | Raw accelerometer readings, PX4 only. The detector computes vibration from them. Stored as columns, because there are hundreds per second |
 | `modes` | t_s, mode_name | Flight-mode changes |
 
 **Rules:**
+- **Built (M4):** all tables, in `models.py`, filled by `parser/` (shared helpers in `parser/normalize.py`).
 - `t_s` = seconds since the first message in the log. The raw timestamp is kept as `t_raw_us`.
 - A missing value is **NaN, never 0**. A 0 V reading looks like a dead battery and causes false alarms.
 - Rows are sorted by time. Duplicate or backwards timestamps are noted in `meta.warnings`.
@@ -77,10 +79,11 @@ Checked on 2026-12-20 against three public logs in `tests/data/`: ArduPlane 3.8.
 | `gps.lat_deg` | `GPS.Lat`, already degrees (pymavlink scales it). **Verified** | 1.11: `lat` integer ÷ 1e7. 1.15: renamed `latitude_deg`, float degrees. **Verified**. The rename version is between 1.11 and 1.15 *(verify exact version)*. |
 | `gps.lon_deg` | `GPS.Lng`, degrees. **Verified** | 1.11: `lon` ÷ 1e7. 1.15: `longitude_deg`. **Verified** |
 | `gps.alt_m` | `GPS.Alt`, metres. **Verified** | 1.11: `alt` integer millimetres ÷ 1000. 1.15: `altitude_msl_m`, metres. **Verified** |
-| `battery.voltage_v` | `BAT.Volt`. **Verified** (3.8.2; newer versions add a battery instance field *(verify)*) | `battery_status.voltage_v`. **Verified**. Two batteries appear as instances 0 and 1. |
-| `battery.current_a` | `BAT.Curr`. **Verified** | `battery_status.current_a`. **Verified**. The simulator log shows -1.0, probably meaning "not measured" *(verify)*. |
-| `vibration.*` | `VIBE.VibeX`, `VibeY`, `VibeZ`, `Clip0`–`Clip2`. **Verified** (3.8.2; newer versions add an IMU instance field *(verify)*) | Not logged directly. `sensor_combined.accelerometer_m_s2[0..2]` **verified**. `vehicle_imu_status.accel_vibration_metric` also exists in both PX4 logs; what it measures is *(verify)*. |
-| `modes.mode_name` | `MODE.Mode` is a **number**, not a name. **Verified**. pymavlink decodes it using the vehicle type (plane mode 0 = MANUAL, verified). | `vehicle_status.nav_state`, a number. **Verified** that it exists; the number-to-name table is *(verify)*. |
+| `battery.voltage_v` | `BAT.Volt`. **Verified** (3.8.2). Several batteries, **verified in source (M3):** up to 4.0 the extra ones are separate messages `BAT2` to `BAT9`; from 4.1 all use `BAT` with a number field, named `Instance` in 4.1 to 4.4 and `Inst` in 4.5 and 4.6. A voltage of 0 is read as missing. | `battery_status.voltage_v`. **Verified**. Two batteries appear as instances 0 and 1. 0 V means "unknown" (**verified in source**, v1.11 to v1.16) and is read as missing, as are rows with `connected` = false. |
+| `battery.current_a` | `BAT.Curr`. **Verified**. Without a current sensor, 4.5.7 writes NaN (**verified in source**). | `battery_status.current_a`. **Verified**. The simulator log shows -1.0, which means "unknown" (**verified in source**, v1.11 to v1.16) and is read as missing. |
+| `battery.cell_count` | Not logged in `BAT`. **Verified in source** (4.5.7). The user enters it. | `battery_status.cell_count`, the pilot's `BATn_N_CELLS` setting. **Verified** (1.11, 1.15). 0 means "unknown" and is read as missing. |
+| `vibration.*` | `VIBE.VibeX`, `VibeY`, `VibeZ`, `Clip0`–`Clip2`. **Verified** (3.8.2). **Verified in source (M4):** from 4.1 there is one row per accelerometer, with its number in `IMU` and a single `Clip`. For older logs the three clip counts are added up. | Not logged directly. `sensor_combined.accelerometer_m_s2[0..2]` **verified**. `vehicle_imu_status.accel_vibration_metric` also exists in both PX4 logs, but measures something else (section 3.3). |
+| `modes.mode_name` | `MODE.Mode` is a **number**, not a name. **Verified**. pymavlink decodes it using the vehicle type (plane mode 0 = MANUAL, verified). | `vehicle_status.nav_state`, a number. **Verified**. Names come from PX4's own message definition, **verified** in source for v1.11 to v1.16 (M2). Numbers 7, 8, 9 and 16 were reused for different modes between versions, so they are shown as `nav_state 8` instead of a guessed name. |
 
 ### 2.3 How we verified the table (M1)
 
@@ -93,46 +96,51 @@ Checked on 2026-12-20 against three public logs in `tests/data/`: ArduPlane 3.8.
 ## 3. Detectors
 
 Each detector has this signature:
-`detect_X(flight: NormalizedFlight, cfg: XConfig) -> list[Event]`
+`detect_X(flight: NormalizedFlight, cfg: XConfig) -> DetectorResult`
+(`detect_battery_sag` also takes an optional `cell_count`, section 3.2)
 
 Its `cfg` is a dataclass loaded from `config.toml`. **TOML** is a plain-text settings format that allows `#` comments, so every threshold can carry a comment with its source or rationale. Python 3.11+ reads it with the built-in `tomllib` module, so it adds **no new dependency** (chosen over YAML, which would need the PyYAML package). Example:
 
 ```toml
 [gps_dropout]
-min_duration_s = 1.0  # Source: HOW.md 3.1. Dropouts under ~1 s are usually harmless (to verify vs EKF GPS timeout).
-min_sats = 6          # Source: project detection rules. Fewer satellites means a weaker position (to verify per firmware).
+min_duration_s = 1.0  # Source: HOW.md 3.1. PX4 EKF2 treats a position source as lost after 1 s without use.
+min_sats = 6          # Source: project detection rules. Both firmwares use 6 in their own GPS checks.
 
 [storage]
 retention_days = 0    # Owner decision 2026-12-20: keep reports until deleted. 0 = never auto-delete.
 ```
 
-The detector also returns a status: **ran**, or **skipped** with a reason (for example, "no BAT messages"). A skipped check is never reported as a passed check.
+A `DetectorResult` holds the list of events and a status: **ran**, or **skipped** with a reason (for example, "no BAT messages"). It can also carry **notes** that say which part of a check did not run. A skipped check is never reported as a passed check.
 
 ### 3.1 GPS dropout
 
 | Item | Detail |
 |---|---|
 | **Input fields** | `gps.fix_type` (`GPS.Status` / `vehicle_gps_position.fix_type`), `gps.num_sats`, `gps.lat_deg`, `gps.lon_deg` |
-| **Detection rule** | Start an event when `fix_type < 3` (no 3D fix) **or** `num_sats < min_sats`. End it when both are fine again. Keep events lasting at least `min_duration_s`. Each event records which condition fired (`reason`: `fix_type`, `low_sats`, or both). |
-| **Default threshold** | `min_duration_s = 1.0` · `min_sats = 6` |
-| **Why this value** | A 3D fix (position from at least four satellites) is what navigation needs. The receiver can report a 3D fix with only 4–5 satellites, but the position is often poor, so the project rules also flag fewer than 6 satellites *(verify how each firmware's own GPS checks use satellite count)*. Dropouts under about 1 s are common and usually harmless because the navigation filter can coast briefly. This is a starting point; verify it against the EKF GPS-timeout behavior of the firmware version we test *(verify)*. |
+| **Detection rule** | Start an event when `fix_type < min_fix_type` (no 3D fix) **or** `num_sats < min_sats`. End it when both are fine again. Keep events lasting at least `min_duration_s`. Each event records which condition fired (`reason`: `fix_type`, `low_sats`, or both). |
+| **Default threshold** | `min_fix_type = 3` · `min_sats = 6` · `min_duration_s = 1.0` |
+| **Why this value** | A 3D fix (position from at least four satellites) is what navigation needs. The receiver can report a 3D fix with only 4–5 satellites, but the position is often poor, so the project rules also flag fewer than 6 satellites. **Verified in source (M2):** both firmwares use the same number in their own checks. ArduPilot EKF3 (Copter-4.5.7) fails its pre-flight GPS check below 6 satellites, and PX4 v1.15.0 has `EKF2_REQ_NSATS` = 6 by default and fails its fix check when `fix_type < 3`. Pilots can change these settings. The 1 s minimum matches PX4 v1.15.0, where EKF2 treats a horizontal position source as lost after 1 s without use (`no_aid_timeout_max`). The matching ArduPilot timeout is *(verify)*. |
 | **Severity** | low < 2 s · medium 2–10 s · high > 10 s. These are starting bands to tune with real flights. |
-| **Output fields** | `start_s`, `end_s`, `duration_s`, `severity`, last good `lat_deg` / `lon_deg` before the dropout, `flight_mode` at start, `min_num_sats` during the event, `reason` |
-| **Known limitations** | GPS messages arrive at roughly 5–10 Hz *(verify)*, so timing is only accurate to about 0.1–0.2 s. The position is the **last known** fix, not the true position. The rule checks only the first GPS instance. A dropout may not affect flight, if the controller used another sensor. |
+| **Output fields** | `start_s`, `end_s`, `duration_s`, `severity`, last good `lat_deg` / `lon_deg` before the dropout, `flight_mode` at start. In `details`: `reason`, `min_num_sats`, `min_fix_type`, `had_good_gps_before` (false = the receiver may still have been starting up), `recovered` (false = the log ended during the dropout) |
+| **Known limitations** | GPS messages arrive about every 0.2 s in both real sample logs (0.05 s in the simulator log), so start and end are each accurate to about 0.2 s. **Faults of 1 to 2 s are therefore less reliable:** in 200 random synthetic faults that short, 197 were found and 186 had a duration within 10%. For faults of 2 to 20 s it was 200 of 200 for both. The normal start-up search for satellites is reported as a dropout if it is in the log (the PX4 simulator log shows this). A dropout that flickers is split into several events, and flickers shorter than `min_duration_s` are not reported. If GPS messages stop completely, no event is raised, only a warning about the gap (`parser.gap_warning_s`). PX4 fix type 8 (extrapolated position) counts as good, as it does in PX4's own fix check. ArduPilot describes `NSats` as satellites *visible* and PX4 as satellites *used*, so the same limit may not mean exactly the same thing. The position is the **last known** fix, not the true position. The rule checks only the first GPS receiver. A dropout may not affect flight, if the controller used another sensor. |
 
 ### 3.2 Battery sag
 
 | Item | Detail |
 |---|---|
-| **Input fields** | `battery.voltage_v` (`BAT.Volt` / `battery_status.voltage_v`), `battery.current_a` (`BAT.Curr` / `battery_status.current_a`), `battery.battery_id`. Config input: `cell_count` (required). |
+| **Input fields** | `battery.voltage_v` (`BAT.Volt` / `battery_status.voltage_v`), `battery.current_a` (`BAT.Curr` / `battery_status.current_a`), `battery.battery_id`. `battery.cell_count` (`battery_status.cell_count`, PX4 only). Extra input: `cell_count`, the manual fallback. |
+| **Cell count** | **Owner decision (2026-12-22):** read it from the log when it is there; the user enters it when it is not. PX4 logs it if the pilot set it. ArduPilot does not, so for `.bin` logs it must be entered: one number, or one per battery such as `{1: 6, 2: 12}`. If both are there and disagree, the log's value is used and a note says so. With neither, the detector stops with a clear error. It is an argument, not a value in `config.toml`, because it belongs to the drone and not to the rule. |
 | **Per-cell voltage** | `voltage_v ÷ cell_count` |
-| **Rule A: low voltage under load** | Event when per-cell voltage < `low_cell_v` **and** `current_a >= min_current_a` for at least `min_duration_s`. |
-| **Rule B: sag drop** | Event when per-cell voltage falls by at least `sag_drop_cell_v` within `sag_window_s` while current is at or above `min_current_a`. |
-| **Default thresholds** | `low_cell_v = 3.5` · `min_current_a = 2.0` · `min_duration_s = 2.0` · `sag_drop_cell_v = 0.3` · `sag_window_s = 2.0` |
-| **Why these values** | 3.5 V per cell is a common low-voltage cutoff for LiPo packs under load *(verify against your pack's datasheet; packs differ)*. `min_current_a` filters out sensor noise on the ground. 0.3 V per cell in 2 s is a guess for "too large a drop at steady current", to be checked with a bench test *(verify)*. |
-| **Severity** | medium = Rule A, sustained. high = per-cell voltage below 3.3 V *(verify)*. low = Rule B only. |
-| **Output fields** | `start_s`, `end_s`, `duration_s`, `min_cell_v`, `peak_current_a`, `severity`, `flight_mode`, `lat_deg`, `lon_deg` |
-| **Known limitations** | The user **must enter the cell count**. We will not guess it from voltage, because a wrong guess gives silent wrong results. Voltage always drops under load, so events are flags, not verdicts. If the current sensor is missing (`current_a` = 0), only the voltage-based rule works. Multiple batteries are reported by `battery_id`. |
+| **Under load** | `current_a >= min_current_a` |
+| **Rule A: low voltage under load** | Event when per-cell voltage < `low_cell_v` under load for at least `min_duration_s`. It ends when the voltage is back or the load stops. |
+| **Rule B: sag drop** | Event when per-cell voltage falls by at least `sag_drop_cell_v` within `sag_window_s`, comparing only readings under load, so motors starting from idle do not count. It ends when the voltage is back to less than that drop, or the load stops. |
+| **Both rules at once** | Overlapping events on the same battery are reported as one, with `rule` = `both`. |
+| **Default thresholds** | `low_cell_v = 3.5` · `critical_cell_v = 3.3` · `min_current_a = 2.0` · `min_duration_s = 2.0` · `sag_drop_cell_v = 0.3` · `sag_window_s = 2.0` · `max_cell_v = 4.4` (cell-count check, not a fault rule) |
+| **Why these values** | **Verified in source (M3):** PX4 v1.15.0 describes a "steep dropoff at 3.5V" and treats a cell as empty at 3.6 V by default (`BAT1_V_EMPTY`). **Verified in docs (M3):** ArduPilot's [tuning guide](https://ardupilot.org/copter/docs/setting-up-for-tuning.html) gives 3.3 V per cell as the minimum for standard LiPos. Packs differ, so check the datasheet. **Still our own choices** *(verify)*: 2 A as "under load", 2 s as the minimum time (ArduPilot's own low-battery failsafe waits 10 s by default, verified in Copter-4.5.7), and 0.3 V per cell in 2 s as "too large a drop". For scale, PX4 v1.15.0 expects 0.1 V per cell at full throttle by default and allows 0.07 to 0.5 V (`BAT1_V_LOAD_DROP`). A bench test should settle it. |
+| **Severity** | high = per-cell voltage below `critical_cell_v`, by either rule. medium = Rule A. low = Rule B only. |
+| **Output fields** | `start_s`, `end_s`, `duration_s`, `severity`, `flight_mode` at start, last known `lat_deg` / `lon_deg`. In `details`: `battery_id`, `cell_count`, `cell_count_source` (`log` or `entered`), `rule` (`low_voltage`, `sag_drop` or `both`), `min_cell_v`, `peak_current_a`, `recovered` (false = the log ended during the sag) |
+| **Missing data** | No battery messages: **skipped**. No current data (all readings missing or 0): only Rule A runs, on voltage alone, and the result carries a note. A battery without usable voltage is named in the notes. |
+| **Known limitations** | The result is only as good as the **cell count**. The one in a PX4 log is a setting the pilot typed in, so it can be wrong too. We do not guess it from voltage, because a wrong guess gives silent wrong results. A count that is much too small is noticed (more than `max_cell_v` per cell) and that battery is not checked. A count that is slightly wrong is not noticed: 11 instead of 12 looks normal. Voltage always drops under load, so events are flags, not verdicts, and a hard climb can trigger Rule B. In 200 random synthetic sags of 2 to 20 s, all were found with duration within 10%, both at 10 readings per second and at 3.3 (the rates in the ArduPilot and PX4 sample logs). **Sags of 1 to 2 s are often missed:** 104 of 200 were found, because Rule A needs 2 s. One faulty low reading can trigger Rule B, which has no minimum duration. If the voltage never recovers after a sudden drop, that event lasts until the load ends, and a later low-voltage period becomes part of it. A battery that disconnects in flight gives no event, since the readings stop being valid. |
 
 ### 3.3 Vibration spike
 
@@ -140,14 +148,15 @@ The detector also returns a status: **ran**, or **skipped** with a reason (for e
 
 | Item | Detail |
 |---|---|
-| **Input fields (ArduPilot)** | `VIBE.VibeX`, `VibeY`, `VibeZ` (m/s²) and `VIBE.Clip0`–`Clip2` *(verify)* |
-| **Input fields (PX4)** | No vibration message by default. Compute it from `sensor_combined.accelerometer_m_s2` *(verify)*: high-pass filter each axis, then take the RMS over a 1 s window. If `vehicle_imu_status` logs a vibration metric, use that instead *(verify)*. |
-| **Detection rule** | Event when any axis is at or above `threshold_m_s2` for at least `min_duration_s`, **or** `clip_count` increases during the window. |
-| **Default thresholds** | `threshold_m_s2 = 30` · `min_duration_s = 0.5` |
-| **Why these values** | ArduPilot's vibration guidance treats values below about 30 m/s² as acceptable and above about 60 m/s² as a problem *(verify against the current ArduPilot wiki)*. The 0.5 s minimum ignores single-sample noise. PX4's computed metric is on a different scale, so PX4 thresholds need their own calibration *(verify)*. |
-| **Severity** | medium = 30–60 m/s². high = above 60 m/s² or any clipping. |
-| **Output fields** | `start_s`, `end_s`, `duration_s`, `peak_m_s2`, `axis`, `clip_count_delta`, `severity`, `flight_mode`, `lat_deg`, `lon_deg` |
-| **Known limitations** | Landing impacts and sudden stick input can look like vibration, so events are **candidates** to review. Results depend on how the sensor is mounted. ArduPilot's VIBE logging rate may be low *(verify)*. The PX4 estimate is not the same measurement as ArduPilot's. The MVP does no frequency (FFT) analysis, so it cannot identify a propeller imbalance frequency. PX4 vibration is marked **experimental** in the report until calibrated. |
+| **Input fields (ArduPilot)** | `VIBE.VibeX`, `VibeY`, `VibeZ` (m/s²) and the clip counts: `Clip0`–`Clip2` up to 4.0, `Clip` from 4.1 (**verified in source**). ArduPilot computes these levels itself: it removes everything slower than 5 Hz, squares the rest, smooths it at 2 Hz and takes the square root (**verified in source**, Copter-4.5.7). |
+| **Input fields (PX4)** | PX4 logs no matching level, so we compute one from `sensor_combined.accelerometer_m_s2` (**verified**, 1.11 and 1.15): high-pass filter each axis at `px4_highpass_hz`, then take the RMS over a window of `px4_rms_window_s`. Clipping comes from `sensor_combined.accelerometer_clipping`, one bit per axis (**verified in source**, v1.11.2 to v1.16.0; missing in v1.10.1). `vehicle_imu_status.accel_vibration_metric` is **not** used: PX4 computes it as the smoothed difference between neighbouring readings, which is a different quantity (**verified in source**), and its unit changed from m/s to m/s² between v1.12 and v1.13. |
+| **Detection rule** | Event when any axis is at or above `threshold_m_s2` for at least `min_duration_s`, **or** the clip count increases. Flagged periods at most `merge_gap_s` apart, from either rule and any IMU, become one event. |
+| **Default thresholds** | `threshold_m_s2 = 30` · `high_m_s2 = 60` · `min_duration_s = 0.5` · `merge_gap_s = 1.0` · PX4 only: `px4_highpass_hz = 5` · `px4_rms_window_s = 0.25` · `px4_min_rate_hz = 100` |
+| **Why these values** | **Verified in docs (M4):** ArduPilot's [vibration guide](https://ardupilot.org/copter/docs/common-measuring-vibration.html) says levels below 30 m/s² are normally acceptable, and above 60 m/s² nearly always cause problems with position or altitude hold. 5 Hz is ArduPilot's own filter setting (**verified in source**). **Still our own choices** *(verify)*: 0.5 s, the 1 s merge gap and the 100 Hz minimum. The 0.25 s window was chosen by measuring (M4): the 1 s window planned first gave the right duration for only 157 of 200 synthetic bursts of 2 to 20 s, and 0.25 s gave 200. The 30 and 60 limits were written for ArduPilot; using them for PX4 is not calibrated. |
+| **Severity** | medium = 30–60 m/s². high = above 60 m/s² or any clipping. ArduPilot's guide is milder about clipping: under 100 clips in a flight are likely fine. |
+| **Output fields** | `start_s`, `end_s`, `duration_s`, `severity`, `flight_mode` at start, last known `lat_deg` / `lon_deg`. In `details`: `rule` (`vibration`, `clipping` or `both`), `peak_m_s2`, `axis`, `imu` (the one with the peak), `clip_count_delta` (PX4: number of readings that clipped), `source` (`logged` or `computed`), `experimental` (true for PX4), `recovered` (false = the log ended during the event) |
+| **Missing data** | Neither vibration levels nor accelerometer readings, or readings too far apart (`px4_min_rate_hz`): **skipped**. No clip count, or an IMU whose levels are always 0: a note says what was not checked. Every PX4 result carries a note starting with "EXPERIMENTAL". |
+| **Known limitations** | Landing impacts and sudden stick input can look like vibration, so events are **candidates** to review. Results depend on how the sensor is mounted. **ArduPilot:** in 200 random synthetic bursts of 2 to 20 s, all were found with duration within 10%. For 1 to 2 s all 200 were found but only 138 had the right duration, because VIBE fades out over a few tenths of a second and is logged about 10 times a second (Copter-4.5.7, **verified in source**; 25 in the ArduPlane sample). **PX4:** in 200 random synthetic bursts of 2 to 20 s, all were found with duration within 10%. For 1 to 2 s all 200 were found but only 95 had the right duration, because the averaging window blurs the edges. **PX4 can under-read or miss fast shaking:** each logged reading is an average since the one before (**verified in source**), about 5 ms in the real sample. By calculation, that keeps about 64% of shaking at 100 Hz and 30% at 150 Hz. The synthetic bursts do not model this. There is no frequency (FFT) analysis, so the tool cannot identify a propeller imbalance. |
 
 ## 4. Error handling
 
@@ -171,7 +180,7 @@ The detector also returns a status: **ran**, or **skipped** with a reason (for e
 | Layer | What it tests | Example |
 |---|---|---|
 | **1. Unit tests on synthetic data** | Each detector rule on hand-made `NormalizedFlight` objects. Fast, many cases. | Inject `fix_type = 1` from t = 60 s to 63 s. Expect 1 event, start 60.0 ± 0.5 s, duration 3.0 ± 0.3 s. |
-| **2. Synthetic flights with known faults** | Full pipeline on realistic flights. A script writes faults at known times to `fixtures/synthetic/`. | Five GPS faults, three battery sags, two vibration bursts, plus one clean flight that must produce **zero** events. |
+| **2. Synthetic flights with known faults** | Full pipeline on realistic flights. `tests/synthetic/generate.py` writes faults at the times listed in `faults.json`. | Five GPS faults, three battery sags, two vibration bursts, plus one clean flight that must produce **zero** events. |
 | **3. One real sample log per format** | Parser runs on real data. Detectors run without error. Event count matches a hand-checked result. | One ArduPilot `.bin` and one PX4 `.ulg`, from public sample sets *(verify licensing and size before committing them)* |
 | **4. Parser mapping tests** | Parsed values match the official tool output (section 2.3) | Compare 5 random rows against `mavlogdump` / `ulog2csv` |
 | **5. Storage and privacy tests** | Raw log is never saved; a user only lists their own reports; delete removes a report; only the owner's email opens the admin view; the PDF shows the right "Requested by" email; auto-delete only runs when `retention_days > 0` | After a full upload run, the temp folder is empty and the database has no raw-log column. User A's email never returns user B's reports. Sign-in itself is mocked in tests (no real Google call). With `retention_days = 0`, a 1-year-old report is kept. |
@@ -193,7 +202,7 @@ flight-log-analyzer/
 ├── .github/workflows/
 │   └── tests.yml          (M1) CI: runs pytest on every push
 ├── src/flight_log_analyzer/
-│   ├── models.py          NormalizedFlight, Event dataclasses
+│   ├── models.py          NormalizedFlight, Event, DetectorResult dataclasses
 │   ├── config/
 │   │   ├── config.toml    thresholds, retention, upload limit (every value has a comment)
 │   │   └── loader.py      loads config.toml into dataclasses

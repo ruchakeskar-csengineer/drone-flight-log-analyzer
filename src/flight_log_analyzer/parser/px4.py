@@ -9,12 +9,16 @@ with ``timestamp`` in microseconds since boot.
 
 from __future__ import annotations
 
+import math
+from array import array
 from pathlib import Path
 from typing import Any
 
 from pyulog import ULog
 
+from ..models import AccelSeries, BatterySample, GpsSample, ModeChange, NormalizedFlight
 from .common import FORMAT_PX4, LogSummary, MessageSummary
+from .normalize import build_flight
 
 # Topics the detectors need (ROADMAP M1, HOW.md 2.2).
 DETECTOR_TOPICS: tuple[str, ...] = (
@@ -145,6 +149,127 @@ def summarize(path: Path | str, wanted: tuple[str, ...] = DETECTOR_TOPICS) -> Lo
         duration_s=duration_s,
         messages=messages,
         missing=missing,
+        log_start_us=int(start_us),
         partial=partial,
         warnings=warnings,
     )
+
+
+# vehicle_status.nav_state numbers, checked in PX4 source (msg/VehicleStatus.msg)
+# for v1.11.2, v1.12, v1.13, v1.14, v1.15, v1.16 and main. Numbers 7, 8, 9 and 16
+# are left out on purpose: PX4 reused them for different modes between versions.
+NAV_STATE_NAMES: dict[int, str] = {
+    0: "MANUAL",
+    1: "ALTCTL",
+    2: "POSCTL",
+    3: "AUTO_MISSION",
+    4: "AUTO_LOITER",
+    5: "AUTO_RTL",
+    6: "POSITION_SLOW",
+    10: "ACRO",
+    12: "DESCEND",
+    13: "TERMINATION",
+    14: "OFFBOARD",
+    15: "STAB",
+    17: "AUTO_TAKEOFF",
+    18: "AUTO_LAND",
+    19: "AUTO_FOLLOW_TARGET",
+    20: "AUTO_PRECLAND",
+    21: "ORBIT",
+    22: "AUTO_VTOL_TAKEOFF",
+    **{23 + i: f"EXTERNAL{i + 1}" for i in range(8)},
+}
+
+
+def _gps_samples(data: dict[str, Any], start_us: int) -> list[GpsSample]:
+    """Convert vehicle_gps_position columns to SI units, for old and new field names."""
+    stamps = data["timestamp"]
+    n = len(stamps)
+
+    def column(new_name: str, old_name: str = "", old_scale: float = 1.0) -> list[float]:
+        if new_name in data:
+            return [float(v) for v in data[new_name]]
+        if old_name in data:
+            return [float(v) / old_scale for v in data[old_name]]
+        return [math.nan] * n
+
+    columns = zip(
+        stamps,
+        column("fix_type"),
+        column("satellites_used"),
+        column("latitude_deg", "lat", 1e7),
+        column("longitude_deg", "lon", 1e7),
+        column("altitude_msl_m", "alt", 1e3),
+        column("hdop"),
+    )
+    return [GpsSample((int(t) - start_us) / 1e6, int(t), *values) for t, *values in columns]
+
+
+def _battery_samples(data: dict[str, Any], multi_id: int, start_us: int) -> list[BatterySample]:
+    """Convert battery_status columns, turning PX4's "unknown" values into NaN.
+
+    PX4's message definition (checked in v1.11.2 to v1.16.0) uses 0 V and -1 A for
+    "unknown". ``cell_count`` is the pilot's BATn_N_CELLS setting (checked in v1.15.0
+    battery.cpp), where 0 means "unknown". Readings with ``connected`` = false carry no usable voltage either.
+    """
+    n = len(data["timestamp"])
+    connected = data.get("connected", [1] * n)
+    currents = data.get("current_a", [math.nan] * n)
+    cell_counts = data.get("cell_count", [0] * n)
+    return [
+        BatterySample(
+            t_s=(int(t) - start_us) / 1e6,
+            t_raw_us=int(t),
+            battery_id=multi_id + 1,
+            voltage_v=float(volts) if is_connected and volts > 0 else math.nan,
+            current_a=float(amps) if amps >= 0 else math.nan,
+            cell_count=int(cells) if cells > 0 else None,
+        )
+        for t, volts, amps, is_connected, cells in zip(
+            data["timestamp"], data["voltage_v"], currents, connected, cell_counts
+        )
+    ]
+
+
+def _accel_series(data: dict[str, Any], start_us: int) -> AccelSeries:
+    """Convert sensor_combined columns. Its ``accelerometer_clipping`` holds one bit per axis.
+
+    Each reading is the average since the one before (PX4 message definition, checked
+    in v1.11.2 to v1.16.0). The clipping field does not exist in v1.10.1.
+    """
+    clipping = data.get("accelerometer_clipping")
+    return AccelSeries(
+        array("d", ((int(t) - start_us) / 1e6 for t in data["timestamp"])),
+        *(array("d", data[f"accelerometer_m_s2[{i}]"].tolist()) for i in range(3)),
+        clipped=None if clipping is None else array("b", (int(bits) != 0 for bits in clipping)),
+    )
+
+
+def load(path: Path | str, gap_warning_s: float) -> NormalizedFlight:
+    """Read a .ulg log into the shared model (field mapping: HOW.md 2.2).
+
+    Only instance 0 of the GPS and status topics is used. Every battery is read.
+    """
+    summary = summarize(path)
+    start_us = summary.log_start_us or 0
+    ulog = ULog(str(path), ["vehicle_gps_position", "vehicle_status", "battery_status", "sensor_combined"])
+    topics = {d.name: d.data for d in ulog.data_list if d.multi_id == 0}
+
+    gps: list[GpsSample] = []
+    if "vehicle_gps_position" in topics:
+        gps = _gps_samples(topics["vehicle_gps_position"], start_us)
+    modes: list[ModeChange] = []
+    if "vehicle_status" in topics:
+        status = topics["vehicle_status"]
+        modes = [
+            ModeChange((int(t) - start_us) / 1e6, NAV_STATE_NAMES.get(int(s), f"nav_state {int(s)}"))
+            for t, s in zip(status["timestamp"], status["nav_state"])
+        ]
+    battery = [
+        sample
+        for dataset in ulog.data_list
+        if dataset.name == "battery_status"
+        for sample in _battery_samples(dataset.data, dataset.multi_id, start_us)
+    ]
+    accel = _accel_series(topics["sensor_combined"], start_us) if "sensor_combined" in topics else None
+    return build_flight(summary, gps, modes, gap_warning_s, battery, accel=accel)

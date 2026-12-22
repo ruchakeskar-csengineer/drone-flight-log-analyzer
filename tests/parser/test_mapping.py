@@ -11,11 +11,11 @@ import csv
 import json
 import math
 import random
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import pymavlink
 import pytest
 
 from flight_log_analyzer.parser import ardupilot, px4
@@ -23,13 +23,11 @@ from flight_log_analyzer.parser import ardupilot, px4
 ROWS_TO_CHECK = 5
 
 
-def _tool(name: str) -> str:
-    """Find a tool installed with pymavlink/pyulog: next to this Python first, then on PATH."""
-    beside_python = Path(sys.executable).parent / name
-    path = str(beside_python) if beside_python.exists() else shutil.which(name)
-    if path is None:
-        pytest.fail(f"{name} not found on PATH; it is installed with pymavlink/pyulog")
-    return path
+# Run both tools with the same Python that runs pytest. Looking them up on PATH
+# failed on Windows: scripts get an .exe wrapper there, and the Scripts folder
+# is often not on PATH.
+MAVLOGDUMP = Path(pymavlink.__file__).parent / "tools" / "mavlogdump.py"  # shipped inside pymavlink
+ULOG2CSV = [sys.executable, "-c", "from pyulog.ulog2csv import main; main()"]  # same as the ulog2csv command
 
 
 def _same(a, b) -> bool:
@@ -43,7 +41,7 @@ def _same(a, b) -> bool:
 @pytest.mark.parametrize("msg_type", ardupilot.DETECTOR_MESSAGES)
 def test_ardupilot_rows_match_mavlogdump(ardupilot_bin, msg_type):
     out = subprocess.run(
-        [sys.executable, _tool("mavlogdump.py"), "--types", msg_type, "--format", "json", str(ardupilot_bin)],
+        [sys.executable, str(MAVLOGDUMP), "--types", msg_type, "--format", "json", str(ardupilot_bin)],
         capture_output=True,
         text=True,
         check=True,
@@ -68,7 +66,7 @@ PX4_FIELDS = {
 @pytest.mark.parametrize("topic", px4.DETECTOR_TOPICS)
 def test_px4_rows_match_ulog2csv(tmp_path, px4_ulg, topic):
     subprocess.run(
-        [_tool("ulog2csv"), "-m", topic, "-o", str(tmp_path), str(px4_ulg)],
+        [*ULOG2CSV, "-m", topic, "-o", str(tmp_path), str(px4_ulg)],
         capture_output=True,
         check=True,
     )

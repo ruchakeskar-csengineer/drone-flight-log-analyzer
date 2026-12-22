@@ -4,16 +4,24 @@
 # against firmware docs or real flights. Detectors read these values; they
 # never hard-code their own. See HOW.md section 3.
 
+[parser]
+# HOW.md section 4: warn when a detector's messages stop for longer than this.
+# Project choice; normal GPS spacing in the sample logs is 0.05 to 0.2 s.
+gap_warning_s = 1.0
+
 [gps_dropout]
-# HOW.md 3.1: a 3D fix is what navigation needs. Fix type below this = dropout.
-# Scale used by both firmwares in M1 samples: 3 = 3D fix (ArduPilot GPS.Status,
-# PX4 vehicle_gps_position.fix_type). Verified in the M1 sample logs only.
+# Project detection rules, HOW.md 3.1: fix type below 3 (no 3D fix) = dropout.
+# Verified in source: ArduPilot AP_GPS.h (Copter-4.5.7) has 2 = 2D, 3 = 3D;
+# PX4 v1.15.0 EKF2 gps_checks.cpp also fails its fix check when fix_type < 3.
 min_fix_type = 3
-# Project detection rules: fewer satellites than this = dropout, even with a 3D fix
-# (to verify how each firmware's own GPS checks use satellite count).
+# Project detection rules, HOW.md 3.1: fewer satellites than this = dropout, even with a 3D fix.
+# Verified in source: both firmwares use 6 in their own GPS checks. ArduPilot EKF3
+# (Copter-4.5.7) fails its pre-flight check when num_sats < 6; PX4 v1.15.0 has
+# EKF2_REQ_NSATS default 6. Both can be changed by the pilot, so it may differ per drone.
 min_sats = 6
-# HOW.md 3.1: dropouts shorter than ~1 s are common and usually harmless because
-# the navigation filter coasts briefly (to verify vs the EKF GPS-timeout behavior).
+# HOW.md 3.1: shorter dropouts are ignored. Rationale: PX4 v1.15.0 EKF2 treats a
+# horizontal aiding source as lost after 1 s without use (no_aid_timeout_max, common.h).
+# The matching ArduPilot timeout is still to verify.
 min_duration_s = 1.0
 # HOW.md 3.1 severity bands: low < 2 s, medium 2-10 s, high > 10 s.
 # Starting bands, to tune with real flights.
@@ -21,28 +29,60 @@ severity_medium_s = 2.0
 severity_high_s = 10.0
 
 [battery_sag]
-# HOW.md 3.2: 3.5 V per cell is a common LiPo low-voltage cutoff under load
-# (to verify against the pack's datasheet; packs differ).
+# All voltages here are per cell: pack voltage divided by the cell count, which comes
+# from the log (PX4) or, if the log has none (ArduPilot), from the user.
+# HOW.md 3.2 Rule A: low voltage under load. Rationale: PX4 v1.15.0 describes a "steep
+# dropoff at 3.5V" and treats a cell as empty at 3.6 V (src/lib/battery/module.yaml,
+# BAT1_V_EMPTY). Verified in source. Packs differ, so check your pack's datasheet.
 low_cell_v = 3.5
-# HOW.md 3.2: severity "high" below this per-cell voltage (to verify).
+# HOW.md 3.2: severity "high" below this. Source: ArduPilot's tuning guide gives 3.3 V per
+# cell as the minimum for standard LiPos (MOT_BAT_VOLT_MIN), read 2026-12-22:
+# https://ardupilot.org/copter/docs/setting-up-for-tuning.html
 critical_cell_v = 3.3
-# HOW.md 3.2: ignore readings below this current, to filter sensor noise on the ground.
+# HOW.md 3.2: a typical reading above this means the cell count is too small, so the
+# battery is not checked. Rationale: a full LiPo cell is 4.2 V and a high-voltage LiPo cell
+# about 4.35 V (the second figure is to verify), plus a small margin.
+max_cell_v = 4.4
+# HOW.md 3.2: below this current the drone counts as not under load. Project choice (to
+# verify): the drones in the real sample logs, not flying, mostly read 0 to 2 A.
 min_current_a = 2.0
-# HOW.md 3.2: low voltage must last this long to count (Rule A).
+# HOW.md 3.2: low voltage must last this long to count (Rule A). Project choice (to verify).
+# ArduPilot waits longer before its own failsafe: BATT_LOW_TIMER is 10 s by default
+# (Copter-4.5.7 source), because it takes over the flight and we only flag.
 min_duration_s = 2.0
-# HOW.md 3.2 Rule B: a per-cell drop this large within sag_window_s is flagged.
-# A guess for "too large a drop at steady current"; to verify with a bench test.
+# HOW.md 3.2 Rule B: a per-cell drop this large within sag_window_s, under load, is flagged.
+# A starting guess, to verify with a bench test. For scale, PX4 v1.15.0 expects 0.1 V per
+# cell at full throttle by default and allows 0.07 to 0.5 V (BAT1_V_LOAD_DROP).
 sag_drop_cell_v = 0.3
+# HOW.md 3.2 Rule B: how far back to look for the voltage before the drop. A starting
+# guess, to verify: long enough for a throttle change, short enough to ignore discharge.
 sag_window_s = 2.0
 
 [vibration]
-# HOW.md 3.3: ArduPilot guidance treats VIBE below ~30 m/s^2 as acceptable
-# (to verify against the current ArduPilot wiki).
+# HOW.md 3.3: vibration at or above this on any axis is flagged. Source: ArduPilot's guide,
+# read 2026-12-22, says levels below 30 m/s^2 are normally acceptable:
+# https://ardupilot.org/copter/docs/common-measuring-vibration.html
 threshold_m_s2 = 30.0
-# HOW.md 3.3: above ~60 m/s^2 is a problem, so severity "high" (to verify, same source).
+# HOW.md 3.3: severity "high" above this. Source: same guide, levels above 60 m/s^2 nearly
+# always cause problems with position or altitude hold.
 high_m_s2 = 60.0
-# HOW.md 3.3: ignore single-sample noise; must last at least this long.
+# HOW.md 3.3: must last at least this long, to ignore single-sample noise. Project choice
+# (to verify). ArduPilot writes VIBE 10 times a second (Copter-4.5.7 source), so 5 readings.
 min_duration_s = 0.5
+# HOW.md 3.3: flagged periods at most this far apart become one event. Project choice (to
+# verify): without it, clipping that comes and goes gives hundreds of tiny events.
+merge_gap_s = 1.0
+# HOW.md 3.3, PX4 only: slower movement than this is not vibration. Source: ArduPilot uses
+# the same 5 Hz (AP_INERTIAL_SENSOR_ACCEL_VIBE_FLOOR_FILT_HZ, Copter-4.5.7).
+px4_highpass_hz = 5.0
+# HOW.md 3.3, PX4 only: vibration is averaged (RMS) over this long. Project choice,
+# measured in M4: with 1 s only 157 of 200 synthetic bursts of 2 to 20 s had a duration
+# within 10%, with 0.25 s all 200 did. To verify on real flights.
+px4_rms_window_s = 0.25
+# HOW.md 3.3, PX4 only: with fewer accelerometer readings per second than this the check is
+# skipped. Project choice (to verify): the sample logs have 200 and 250, and at 100
+# only shaking up to 50 Hz can be seen at all.
+px4_min_rate_hz = 100.0
 
 [storage]
 # Owner decision 2026-12-20 (HOW.md 7.2): keep reports until deleted. 0 = never auto-delete.

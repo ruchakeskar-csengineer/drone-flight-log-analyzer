@@ -6,6 +6,7 @@ from pathlib import Path
 
 from pyulog import ULogException
 
+from ..models import NormalizedFlight
 from . import ardupilot, px4
 from .common import (
     FORMAT_ARDUPILOT,
@@ -35,6 +36,21 @@ def summarize_log(path: Path | str) -> LogSummary:
         raise FlightLogError(f"Could not read {Path(path).name}: {exc}") from exc
 
 
+def load_flight(path: Path | str, gap_warning_s: float) -> NormalizedFlight:
+    """Detect the log format and read it into the model the detectors use.
+
+    ``gap_warning_s`` comes from ``[parser]`` in config.toml. Raises the same
+    errors as ``summarize_log``.
+    """
+    fmt = detect_format(path)
+    try:
+        if fmt == FORMAT_PX4:
+            return px4.load(path, gap_warning_s)
+        return ardupilot.load(path, gap_warning_s)
+    except ULogException as exc:
+        raise FlightLogError(f"Could not read {Path(path).name}: {exc}") from exc
+
+
 __all__ = [
     "FORMAT_ARDUPILOT",
     "FORMAT_PX4",
@@ -44,6 +60,7 @@ __all__ = [
     "NotAFlightLogError",
     "ardupilot",
     "detect_format",
+    "load_flight",
     "px4",
     "summarize_log",
 ]

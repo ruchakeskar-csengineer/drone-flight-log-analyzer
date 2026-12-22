@@ -8,13 +8,16 @@ mode name from MODE messages into its ``flightmode`` attribute.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
 from pymavlink import mavutil
 from pymavlink.DFReader import DFReader_binary
 
+from ..models import BatterySample, GpsSample, ModeChange, NormalizedFlight, VibrationSample
 from .common import FORMAT_ARDUPILOT, LogSummary, MessageSummary
+from .normalize import build_flight
 
 # Messages the detectors need (ROADMAP M1, HOW.md 2.2).
 DETECTOR_MESSAGES: tuple[str, ...] = ("GPS", "BAT", "VIBE", "MODE")
@@ -120,6 +123,88 @@ def summarize(path: Path | str, wanted: tuple[str, ...] = DETECTOR_MESSAGES) -> 
         duration_s=duration_s,
         messages=messages,
         missing=missing,
+        log_start_us=log_start_us,
         partial=partial,
         warnings=warnings,
     )
+
+
+# Up to Copter-4.0 each extra battery had its own message (BAT2 to BAT9). From 4.1
+# all batteries share BAT, told apart by a field named "Instance" (4.1 to 4.4) or
+# "Inst" (4.5 and 4.6). Checked in LogStructure.h of those ArduPilot versions.
+_BATTERY_MESSAGES: tuple[str, ...] = ("BAT", *(f"BAT{n}" for n in range(2, 10)))
+
+
+def _battery_id(row: dict[str, Any]) -> int:
+    """Return the battery number, counted from 1 as ArduPilot does in its own messages."""
+    if row["type"] != "BAT":
+        return int(row["type"].removeprefix("BAT"))
+    return int(row.get("Inst", row.get("Instance", 0))) + 1
+
+
+def _battery_sample(row: dict[str, Any], start_us: int) -> BatterySample:
+    """Convert one BAT row. ArduPilot logs NaN current when there is no current sensor.
+
+    BAT has no cell count (checked in Copter-4.5.7 source), so ``cell_count`` stays None.
+    """
+    voltage = float(row.get("Volt", math.nan))
+    return BatterySample(
+        t_s=(row["TimeUS"] - start_us) / 1e6,
+        t_raw_us=row["TimeUS"],
+        battery_id=_battery_id(row),
+        voltage_v=voltage if voltage > 0 else math.nan,  # 0 V = no reading, not a dead pack
+        current_a=float(row.get("Curr", math.nan)),
+    )
+
+
+def _vibration_sample(row: dict[str, Any], start_us: int) -> VibrationSample:
+    """Convert one VIBE row, old or new layout (checked in ArduPilot source).
+
+    Up to 4.0 one row holds the vibration of the main accelerometer and the clip
+    counts of up to three (Clip0 to Clip2), which are added up here. From 4.1
+    each accelerometer has its own row, with its number in ``IMU`` and one ``Clip``.
+    """
+    clips = [float(row[name]) for name in ("Clip", "Clip0", "Clip1", "Clip2") if name in row]
+    return VibrationSample(
+        t_s=(row["TimeUS"] - start_us) / 1e6,
+        t_raw_us=row["TimeUS"],
+        imu=int(row.get("IMU", 0)) + 1,
+        vib_x=float(row.get("VibeX", math.nan)),
+        vib_y=float(row.get("VibeY", math.nan)),
+        vib_z=float(row.get("VibeZ", math.nan)),
+        clip_count=sum(clips) if clips else math.nan,
+    )
+
+
+def load(path: Path | str, gap_warning_s: float) -> NormalizedFlight:
+    """Read a .bin log into the shared model (field mapping: HOW.md 2.2).
+
+    Newer firmware logs several receivers in GPS messages, told apart by the
+    field ``I`` (checked in ArduPilot Copter-4.5.7 source). Only the first
+    receiver is used. The 3.8.2 sample log has no ``I`` field, so every row counts.
+    """
+    summary = summarize(path)
+    start_us = summary.log_start_us or 0
+    rows = read_messages(path, ("GPS", "MODE", "VIBE", *_BATTERY_MESSAGES))
+    gps_rows = [r for r in rows if r["type"] == "GPS"]
+    first_receiver = min((r.get("I", 0) for r in gps_rows), default=0)
+    gps = [
+        GpsSample(
+            t_s=(r["TimeUS"] - start_us) / 1e6,
+            t_raw_us=r["TimeUS"],
+            fix_type=float(r.get("Status", math.nan)),
+            num_sats=float(r.get("NSats", math.nan)),
+            lat_deg=float(r.get("Lat", math.nan)),  # pymavlink already scales to degrees
+            lon_deg=float(r.get("Lng", math.nan)),
+            alt_m=float(r.get("Alt", math.nan)),
+            hdop=float(r.get("HDop", math.nan)),
+        )
+        for r in gps_rows
+        if r.get("I", 0) == first_receiver
+    ]
+    modes = [
+        ModeChange((r["TimeUS"] - start_us) / 1e6, str(r["mode_name"])) for r in rows if r["type"] == "MODE"
+    ]
+    battery = [_battery_sample(r, start_us) for r in rows if r["type"] in _BATTERY_MESSAGES]
+    vibration = [_vibration_sample(r, start_us) for r in rows if r["type"] == "VIBE"]
+    return build_flight(summary, gps, modes, gap_warning_s, battery, vibration)
