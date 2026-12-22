@@ -15,7 +15,7 @@ from typing import Any
 from pymavlink import mavutil
 from pymavlink.DFReader import DFReader_binary
 
-from ..models import BatterySample, GpsSample, ModeChange, NormalizedFlight
+from ..models import BatterySample, GpsSample, ModeChange, NormalizedFlight, VibrationSample
 from .common import FORMAT_ARDUPILOT, LogSummary, MessageSummary
 from .normalize import build_flight
 
@@ -157,6 +157,25 @@ def _battery_sample(row: dict[str, Any], start_us: int) -> BatterySample:
     )
 
 
+def _vibration_sample(row: dict[str, Any], start_us: int) -> VibrationSample:
+    """Convert one VIBE row, old or new layout (checked in ArduPilot source).
+
+    Up to 4.0 one row holds the vibration of the main accelerometer and the clip
+    counts of up to three (Clip0 to Clip2), which are added up here. From 4.1
+    each accelerometer has its own row, with its number in ``IMU`` and one ``Clip``.
+    """
+    clips = [float(row[name]) for name in ("Clip", "Clip0", "Clip1", "Clip2") if name in row]
+    return VibrationSample(
+        t_s=(row["TimeUS"] - start_us) / 1e6,
+        t_raw_us=row["TimeUS"],
+        imu=int(row.get("IMU", 0)) + 1,
+        vib_x=float(row.get("VibeX", math.nan)),
+        vib_y=float(row.get("VibeY", math.nan)),
+        vib_z=float(row.get("VibeZ", math.nan)),
+        clip_count=sum(clips) if clips else math.nan,
+    )
+
+
 def load(path: Path | str, gap_warning_s: float) -> NormalizedFlight:
     """Read a .bin log into the shared model (field mapping: HOW.md 2.2).
 
@@ -166,7 +185,7 @@ def load(path: Path | str, gap_warning_s: float) -> NormalizedFlight:
     """
     summary = summarize(path)
     start_us = summary.log_start_us or 0
-    rows = read_messages(path, ("GPS", "MODE", *_BATTERY_MESSAGES))
+    rows = read_messages(path, ("GPS", "MODE", "VIBE", *_BATTERY_MESSAGES))
     gps_rows = [r for r in rows if r["type"] == "GPS"]
     first_receiver = min((r.get("I", 0) for r in gps_rows), default=0)
     gps = [
@@ -187,4 +206,5 @@ def load(path: Path | str, gap_warning_s: float) -> NormalizedFlight:
         ModeChange((r["TimeUS"] - start_us) / 1e6, str(r["mode_name"])) for r in rows if r["type"] == "MODE"
     ]
     battery = [_battery_sample(r, start_us) for r in rows if r["type"] in _BATTERY_MESSAGES]
-    return build_flight(summary, gps, modes, gap_warning_s, battery)
+    vibration = [_vibration_sample(r, start_us) for r in rows if r["type"] == "VIBE"]
+    return build_flight(summary, gps, modes, gap_warning_s, battery, vibration)

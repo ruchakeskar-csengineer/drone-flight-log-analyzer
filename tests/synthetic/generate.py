@@ -1,24 +1,33 @@
-"""Make synthetic flights with GPS and battery faults at known times.
+"""Make synthetic flights with GPS, battery and vibration faults at known times.
 
 Three kinds, from fastest to most realistic:
 - ``make_flight``: a NormalizedFlight in memory, for detector rule tests.
 - ``write_bin``: a small ArduPilot .bin file, so the real parser runs too.
-- ``inject_px4_gps_fault`` and ``inject_px4_battery_fault``: a copy of a real .ulg
-  with some bytes changed.
+- ``inject_px4_gps_fault``, ``inject_px4_battery_fault`` and ``inject_px4_vibration``:
+  a copy of a real .ulg with some bytes changed.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import random
 import struct
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from pyulog import ULog
 
-from flight_log_analyzer.models import BatterySample, FlightMeta, GpsSample, ModeChange, NormalizedFlight
+from flight_log_analyzer.models import (
+    AccelSeries,
+    BatterySample,
+    FlightMeta,
+    GpsSample,
+    ModeChange,
+    NormalizedFlight,
+    VibrationSample,
+)
 
 FAULTS_JSON = Path(__file__).parent / "faults.json"
 
@@ -125,6 +134,87 @@ def make_battery_flight(rows: Sequence[BatterySample], modes: Sequence[ModeChang
     return NormalizedFlight(meta, tuple(gps_rows(duration_s, ())), tuple(modes), tuple(rows))
 
 
+# --- Vibration -------------------------------------------------------------
+NORMAL_VIBE = 5.0  # m/s^2; ArduPilot's guide shows normal levels below 15
+VIBE_FILTER_S = 1 / (2 * math.pi * 2.0)  # ArduPilot smooths VIBE with a 2 Hz filter
+GRAVITY_Z = -9.81
+
+
+@dataclass(frozen=True)
+class VibrationFault:
+    """From ``start_s`` for ``duration_s`` one axis shakes with an RMS of ``level_m_s2``."""
+
+    start_s: float
+    duration_s: float
+    level_m_s2: float
+    axis: str = "z"
+    clips: int = 0  # clips per reading
+
+
+def vibration_rows(
+    duration_s: float,
+    faults: Sequence[VibrationFault] = (),
+    rate_hz: float = 10.0,
+    noise: float = 0.0,
+    jitter_s: float = 0.0,
+    seed: int = 0,
+    imu: int = 1,
+) -> list[VibrationSample]:
+    """VIBE readings with faults applied, smoothed the way ArduPilot does it.
+
+    ArduPilot filters the squared shaking at 2 Hz and logs its square root (checked
+    in Copter-4.5.7), so a burst fades out over a few tenths of a second.
+    """
+    rng = random.Random(seed)
+    squared = dict.fromkeys("xyz", NORMAL_VIBE**2)
+    rows, clips, now = [], 0, 0.0
+    step_s = 0.002
+    for i in range(int(duration_s * rate_hz) + 1):
+        t = round(i / rate_hz + (rng.uniform(-jitter_s, jitter_s) if i else 0.0), 6)
+        while now < t:
+            target = dict.fromkeys("xyz", NORMAL_VIBE)
+            target.update({f.axis: f.level_m_s2 for f in faults if f.start_s <= now < f.start_s + f.duration_s})
+            for axis in squared:
+                squared[axis] += (target[axis] ** 2 - squared[axis]) * step_s / (VIBE_FILTER_S + step_s)
+            now += step_s
+        clips += sum(f.clips for f in faults if f.start_s <= t < f.start_s + f.duration_s)
+        levels = [max(math.sqrt(squared[a]) + rng.uniform(-noise, noise), 0.0) for a in "xyz"]
+        rows.append(VibrationSample(t, BOOT_US + round(t * 1e6), imu, *levels, clips))
+    return rows
+
+
+def accel_series(
+    duration_s: float,
+    faults: Sequence[VibrationFault] = (),
+    rate_hz: float = 200.0,
+    shake_hz: float = 60.0,
+    noise: float = 1.0,
+    seed: int = 0,
+) -> AccelSeries:
+    """Raw accelerometer readings: gravity, slow 0.5 Hz movement, noise, and shaking during faults."""
+    rng = random.Random(seed)
+    t_s = [i / rate_hz for i in range(int(duration_s * rate_hz) + 1)]
+    columns = {axis: [] for axis in "xyz"}
+    clipped = []
+    for t in t_s:
+        active = [f for f in faults if f.start_s <= t < f.start_s + f.duration_s]
+        for axis, column in columns.items():
+            shake = sum(f.level_m_s2 for f in active if f.axis == axis) * math.sqrt(2)
+            slow = (GRAVITY_Z if axis == "z" else 0.0) + 2.0 * math.sin(math.pi * t)
+            column.append(slow + rng.gauss(0, noise) + shake * math.sin(2 * math.pi * shake_hz * t))
+        clipped.append(int(any(f.clips for f in active)))
+    return AccelSeries(t_s, *columns.values(), clipped)
+
+
+def make_vibration_flight(
+    rows: Sequence[VibrationSample] = (), accel: AccelSeries | None = None, modes: Sequence[ModeChange] = ()
+) -> NormalizedFlight:
+    """A flight in memory with these vibration or accelerometer readings and good GPS."""
+    duration_s = rows[-1].t_s if rows else accel.t_s[-1] if accel is not None else 0.0
+    meta = FlightMeta("synthetic", "synthetic", None, duration_s)
+    return NormalizedFlight(meta, tuple(gps_rows(duration_s, ())), tuple(modes), vibration=tuple(rows), accel=accel)
+
+
 # --- ArduPilot .bin -------------------------------------------------------
 # Layout checked in pymavlink/DFReader.py: every message is A3 95 <type id>
 # then its packed fields; FMT messages (type 128) describe the other types.
@@ -139,6 +229,8 @@ _TYPES = {
     "BAT2": (15, "Qff", "<Qff", "TimeUS,Volt,Curr"),
     "BAT_Instance": (16, "QBff", "<QBff", "TimeUS,Instance,Volt,Curr"),
     "BAT_Inst": (17, "QBff", "<QBff", "TimeUS,Inst,Volt,Curr"),
+    "VIBE_IMU": (18, "QBfffI", "<QBfffI", "TimeUS,IMU,VibeX,VibeY,VibeZ,Clip"),
+    "VIBE_old": (19, "QfffIII", "<QfffIII", "TimeUS,VibeX,VibeY,VibeZ,Clip0,Clip1,Clip2"),
     "MODE": (13, "QMBB", "<QbBB", "TimeUS,Mode,ModeNum,Rsn"),
 }
 
@@ -150,14 +242,18 @@ def write_bin(
     second_receiver: Sequence[GpsSample] | None = None,
     battery: Sequence[BatterySample] = (),
     battery_field: str | None = "Inst",
+    vibration: Sequence[VibrationSample] = (),
+    old_vibe: bool = False,
 ) -> Path:
-    """Write an ArduCopter-style .bin with GPS, MODE and (if given) BAT messages.
+    """Write an ArduCopter-style .bin with GPS, MODE and (if given) BAT and VIBE messages.
 
     ``modes`` holds (time, copter mode number); 5 = LOITER, 6 = RTL. With
     ``second_receiver`` the GPS messages get the newer ``I`` (receiver) field.
     ``battery_field`` is the name of the battery number in BAT, which changed between
-    versions: "Inst", "Instance", or None for the old separate BAT and BAT2 messages.
+    versions: "Inst", "Instance", or None for the old separate BAT and BAT2 messages. ``old_vibe`` writes VIBE as
+    ArduPilot did up to 4.0: no IMU number, and three clip counts.
     """
+    vibe_kind = "VIBE_old" if old_vibe else "VIBE_IMU"
     gps_kind = "GPS" if second_receiver is None else "GPSI"
     out = bytearray()
 
@@ -173,7 +269,7 @@ def write_bin(
     else:
         battery_kinds = dict.fromkeys((1, 2), f"BAT_{battery_field}")
     used_battery_kinds = dict.fromkeys(battery_kinds[s.battery_id] for s in battery)
-    for kind in ("MSG", gps_kind, "MODE", *used_battery_kinds):
+    for kind in ("MSG", gps_kind, "MODE", *used_battery_kinds, *([vibe_kind] if vibration else [])):
         type_id, codes, layout, columns = _TYPES[kind]
         fmt(type_id, 3 + struct.calcsize(layout), {"GPSI": "GPS"}.get(kind, kind.split("_")[0]), codes, columns)
 
@@ -193,6 +289,10 @@ def write_bin(
         timed.append((b.t_raw_us, message(
             battery_kinds[b.battery_id], b.t_raw_us, *number, b.voltage_v, b.current_a
         )))
+    for v in vibration:
+        levels = (v.vib_x, v.vib_y, v.vib_z)
+        values = (*levels, 0, int(v.clip_count), 0) if old_vibe else (v.imu - 1, *levels, int(v.clip_count))
+        timed.append((v.t_raw_us, message(vibe_kind, v.t_raw_us, *values)))
     for _, data in sorted(timed, key=lambda item: item[0]):
         out.extend(data)
     path.write_bytes(out)
@@ -207,11 +307,17 @@ _TYPE_SIZES = {
 
 
 def _overwrite_ulg(
-    src: Path, dest: Path, topic: str, start_s: float, duration_s: float, values: Mapping[str, tuple[str, float]]
+    src: Path,
+    dest: Path,
+    topic: str,
+    start_s: float,
+    duration_s: float,
+    values: Mapping[str, tuple[str, float | Callable[[int], float]]],
 ) -> int:
     """Copy a real .ulg, overwriting fields of ``topic`` (instance 0) in a time range.
 
-    ``values`` maps a field name to its struct code and new value. Returns the
+    ``values`` maps a field name to its struct code and new value, or to a function
+    that gives the value for the 1st, 2nd, ... changed record (0, 1, ...). Returns the
     number of records changed. Everything else stays byte for byte the same.
     ULog layout (checked in pyulog/core.py): 16-byte header, then messages of
     uint16 size, uint8 type, payload. An "A" message gives a topic its id; "D"
@@ -235,7 +341,8 @@ def _overwrite_ulg(
             t = (struct.unpack_from("<Q", data, fields + offsets["timestamp"])[0] - ulog.start_timestamp) / 1e6
             if start_s <= t < start_s + duration_s:
                 for name, (code, value) in values.items():
-                    struct.pack_into("<" + code, data, fields + offsets[name], value)
+                    new = value(changed) if callable(value) else value
+                    struct.pack_into("<" + code, data, fields + offsets[name], new)
                 changed += 1
         pos = body + size
     dest.write_bytes(data)
@@ -254,3 +361,14 @@ def inject_px4_battery_fault(
     """Copy a real .ulg with battery 1 reading these values for ``duration_s``."""
     values = {"voltage_v": ("f", voltage_v), "current_a": ("f", current_a)}
     return _overwrite_ulg(src, dest, "battery_status", start_s, duration_s, values)
+
+
+def inject_px4_vibration(
+    src: Path, dest: Path, start_s: float, duration_s: float, level_m_s2: float, clipping_bits: int = 0
+) -> int:
+    """Copy a real .ulg with the x axis alternating between +level and -level."""
+    values = {
+        "accelerometer_m_s2": ("f", lambda i: level_m_s2 if i % 2 else -level_m_s2),  # offset = x axis
+        "accelerometer_clipping": ("B", clipping_bits),
+    }
+    return _overwrite_ulg(src, dest, "sensor_combined", start_s, duration_s, values)

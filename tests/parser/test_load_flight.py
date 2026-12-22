@@ -1,12 +1,13 @@
 """Both readers fill the shared model, and the detectors run on the public logs."""
 
 import math
+from pathlib import Path
 
 import pytest
 
 from flight_log_analyzer.config import load_config
-from flight_log_analyzer.detectors import detect_battery_sag, detect_gps_dropout
-from flight_log_analyzer.models import GpsSample, ModeChange, NormalizedFlight
+from flight_log_analyzer.detectors import detect_battery_sag, detect_gps_dropout, detect_vibration_spike
+from flight_log_analyzer.models import AccelSeries, GpsSample, ModeChange, NormalizedFlight
 from flight_log_analyzer.parser import NotAFlightLogError, load_flight
 from flight_log_analyzer.parser.common import LogSummary
 from flight_log_analyzer.parser.normalize import build_flight
@@ -125,3 +126,27 @@ def test_backwards_times_are_sorted_and_reported(tmp_path):
 
 def test_mode_before_the_first_change_is_unknown(ardupilot_bin):
     assert load(ardupilot_bin).mode_at(0.0) == "unknown"
+
+
+def test_real_logs_have_calm_vibration(ardupilot_bin, px4_ulg, px4_sitl_ulg):
+    """All three sample logs are free of strong vibration, so any event would be a false alarm."""
+    ardupilot = load(ardupilot_bin)
+    assert (len(ardupilot.vibration), ardupilot.accel) == (23, None)
+    assert {s.imu for s in ardupilot.vibration} == {1}
+    assert detect_vibration_spike(ardupilot, CONFIG.vibration).notes == ()
+    for path, readings in ((px4_ulg, 1298), (px4_sitl_ulg, 7783)):
+        flight = load(path)
+        assert (flight.vibration, len(flight.accel.t_s)) == ((), readings)
+        assert flight.accel.z[0] == pytest.approx(-9.8, abs=0.5)  # gravity, z points down
+    for path in (ardupilot_bin, px4_ulg, px4_sitl_ulg):
+        result = detect_vibration_spike(load(path), CONFIG.vibration)
+        assert (result.status, result.events) == ("ran", ())
+        assert any("EXPERIMENTAL" in n for n in result.notes) == (path != ardupilot_bin)
+
+
+def test_backwards_accelerometer_times_are_sorted():
+    accel = AccelSeries([0.0, 0.2, 0.1], [1.0, 3.0, 2.0], [0.0] * 3, [0.0] * 3, [0, 1, 0])
+    summary = LogSummary(Path("x.ulg"), "synthetic", "test", None, 1.0, {}, [])
+    flight = build_flight(summary, [], [], 1.0, accel=accel)
+    assert (flight.accel.t_s, flight.accel.x, flight.accel.clipped) == ([0.0, 0.1, 0.2], [1.0, 2.0, 3.0], [0, 0, 1])
+    assert any(w.startswith("Accelerometer: 1 duplicate or backwards") for w in flight.meta.warnings)

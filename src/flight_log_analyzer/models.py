@@ -1,13 +1,13 @@
 """Shared data model: what the parsers produce and the detectors read (HOW.md 2.1).
 
 Detectors never see file formats. A missing value is NaN, never 0, because a
-fake 0 would look like a real reading. The vibration table is added together
-with its detector.
+fake 0 would look like a real reading.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -61,6 +61,37 @@ class BatterySample:
 
 
 @dataclass(frozen=True)
+class VibrationSample:
+    """One vibration reading of one IMU (accelerometer chip), as logged by ArduPilot.
+
+    ``imu`` counts from 1. ``clip_count`` is a running total since power-on.
+    """
+
+    t_s: float
+    t_raw_us: int
+    imu: int
+    vib_x: float
+    vib_y: float
+    vib_z: float
+    clip_count: float
+
+
+@dataclass(frozen=True)
+class AccelSeries:
+    """Raw accelerometer readings in m/s^2, for logs without vibration levels (PX4).
+
+    Stored as columns, not one object per reading, because there are hundreds per
+    second. ``clipped`` is 1 where a reading clipped, or None if the log does not say.
+    """
+
+    t_s: Sequence[float]
+    x: Sequence[float]
+    y: Sequence[float]
+    z: Sequence[float]
+    clipped: Sequence[int] | None = None
+
+
+@dataclass(frozen=True)
 class ModeChange:
     """The flight mode that starts at ``t_s`` and lasts until the next change."""
 
@@ -76,6 +107,8 @@ class NormalizedFlight:
     gps: tuple[GpsSample, ...] = ()
     modes: tuple[ModeChange, ...] = ()
     battery: tuple[BatterySample, ...] = ()
+    vibration: tuple[VibrationSample, ...] = ()
+    accel: AccelSeries | None = None
 
     def mode_at(self, t_s: float) -> str:
         """Return the flight mode active at ``t_s``, or "unknown" before the first one."""

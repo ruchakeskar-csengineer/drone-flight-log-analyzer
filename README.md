@@ -2,7 +2,7 @@
 
 A Python tool that reads PX4 (`.ulg`) and ArduPilot (`.bin`) flight logs. The goal is to flag GPS dropouts, battery sag and vibration spikes, and produce a one-page PDF report. See [WHY.md](WHY.md), [HOW.md](HOW.md) and [ROADMAP.md](ROADMAP.md).
 
-**Status: milestone M3 (log readers, GPS dropout detector and battery sag detector).** The vibration detector, the report and the web UI are not built yet. This is a portfolio project, not production software.
+**Status: milestone M4 (log readers and the GPS, battery and vibration detectors).** The report and the web UI are not built yet. This is a portfolio project, not production software.
 
 ## Setup
 
@@ -61,6 +61,19 @@ print(result.status, result.reason, result.notes)
 - If the log and the entered cell count disagree, the log is used and `notes` says so.
 - Read `notes`: without current data only the low-voltage rule runs, and the notes say so.
 
+### Vibration check (Python only for now)
+
+```python
+from flight_log_analyzer.detectors import detect_vibration_spike
+
+result = detect_vibration_spike(flight, config.vibration)  # config and flight as above
+print(result.status, result.reason, result.notes)
+```
+
+- **Checks:** vibration of 30 m/s² or more on any axis for at least 0.5 s, and clipping (the sensor hit its maximum reading). Each event has the flight mode, the peak, its axis and the number of clips.
+- **ArduPilot** logs vibration levels itself (`VIBE` messages). **PX4** does not, so they are computed from the accelerometer. PX4 results are **experimental**: the limits come from ArduPilot's guide and are not calibrated for PX4.
+- **Does not check:** the cause, the vibration frequency, or whether a spike was just a hard landing. In PX4 logs, fast shaking (about 100 Hz and up) can read too low or be missed.
+
 ## Sample logs
 
 Stored in `tests/data/`. Sources, commits and licenses are in [tests/data/README.md](tests/data/README.md):
@@ -72,13 +85,15 @@ Stored in `tests/data/`. Sources, commits and licenses are in [tests/data/README
 
 All thresholds live in [`src/flight_log_analyzer/config/config.toml`](src/flight_log_analyzer/config/config.toml), each with a comment giving its source. A test fails if a value has no comment.
 
-## Known limitations (M3)
+## Known limitations (M4)
 
-- Only the log readers, the GPS check and the battery check are built. The vibration detector, timeline, map, PDF report, web UI, storage and sign-in are not built yet (milestones M4 to M8).
+- Only the log readers and the three checks are built. The timeline, map, PDF report, web UI, storage and sign-in are not built yet (milestones M5 to M8).
 - **The GPS check has not been proven on a real dropout.** It was tested on synthetic flights and on a real PX4 log with a fault written into it. The two real sample logs contain no dropout, and together they hold under 8 s of data.
 - GPS readings come about every 0.2 s, so faults of 1 to 2 s are sometimes missed or measured with more than 10% error. The receiver's normal start-up search is reported as a dropout if it is in the log.
 - **The battery check has not been proven on a real sag.** It was tested on synthetic flights and on a real PX4 log with a fault written into it. The real sample logs contain no sag. About half of the sags of 1 to 2 s are missed, because the low-voltage rule needs 2 s.
 - The 0.3 V sudden-drop limit is a starting guess. A hard climb with a healthy pack may trigger it.
+- **The vibration check has not been proven on real strong vibration.** It was tested on synthetic flights and on a real PX4 log with shaking written into it. The real sample logs contain no strong vibration.
+- **The length of short vibration bursts is unreliable.** Synthetic bursts of 1 to 2 s were all found, but the measured length was within 10% for only 138 of 200 (ArduPilot) and 95 of 200 (PX4). From 2 s up it was 200 of 200 for both.
 - The ArduPilot sample is very short (about 1 s) and from an old firmware (3.8.2-dev). A longer, recent ArduPilot log is still needed.
 - Tested only on the three sample logs above, so other firmware versions may name fields differently. PX4 1.15 already renamed `lat`/`lon`/`alt` in `vehicle_gps_position`.
 - PX4 firmware version is decoded from `ver_sw_release`; the byte layout is still to verify against PX4 docs.

@@ -10,12 +10,13 @@ with ``timestamp`` in microseconds since boot.
 from __future__ import annotations
 
 import math
+from array import array
 from pathlib import Path
 from typing import Any
 
 from pyulog import ULog
 
-from ..models import BatterySample, GpsSample, ModeChange, NormalizedFlight
+from ..models import AccelSeries, BatterySample, GpsSample, ModeChange, NormalizedFlight
 from .common import FORMAT_PX4, LogSummary, MessageSummary
 from .normalize import build_flight
 
@@ -230,6 +231,20 @@ def _battery_samples(data: dict[str, Any], multi_id: int, start_us: int) -> list
     ]
 
 
+def _accel_series(data: dict[str, Any], start_us: int) -> AccelSeries:
+    """Convert sensor_combined columns. Its ``accelerometer_clipping`` holds one bit per axis.
+
+    Each reading is the average since the one before (PX4 message definition, checked
+    in v1.11.2 to v1.16.0). The clipping field does not exist in v1.10.1.
+    """
+    clipping = data.get("accelerometer_clipping")
+    return AccelSeries(
+        array("d", ((int(t) - start_us) / 1e6 for t in data["timestamp"])),
+        *(array("d", data[f"accelerometer_m_s2[{i}]"].tolist()) for i in range(3)),
+        clipped=None if clipping is None else array("b", (int(bits) != 0 for bits in clipping)),
+    )
+
+
 def load(path: Path | str, gap_warning_s: float) -> NormalizedFlight:
     """Read a .ulg log into the shared model (field mapping: HOW.md 2.2).
 
@@ -237,7 +252,7 @@ def load(path: Path | str, gap_warning_s: float) -> NormalizedFlight:
     """
     summary = summarize(path)
     start_us = summary.log_start_us or 0
-    ulog = ULog(str(path), ["vehicle_gps_position", "vehicle_status", "battery_status"])
+    ulog = ULog(str(path), ["vehicle_gps_position", "vehicle_status", "battery_status", "sensor_combined"])
     topics = {d.name: d.data for d in ulog.data_list if d.multi_id == 0}
 
     gps: list[GpsSample] = []
@@ -256,4 +271,5 @@ def load(path: Path | str, gap_warning_s: float) -> NormalizedFlight:
         if dataset.name == "battery_status"
         for sample in _battery_samples(dataset.data, dataset.multi_id, start_us)
     ]
-    return build_flight(summary, gps, modes, gap_warning_s, battery)
+    accel = _accel_series(topics["sensor_combined"], start_us) if "sensor_combined" in topics else None
+    return build_flight(summary, gps, modes, gap_warning_s, battery, accel=accel)

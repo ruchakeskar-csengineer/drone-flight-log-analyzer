@@ -55,6 +55,10 @@ class VibrationConfig:
     threshold_m_s2: float
     high_m_s2: float
     min_duration_s: float
+    merge_gap_s: float
+    px4_highpass_hz: float
+    px4_rms_window_s: float
+    px4_min_rate_hz: float
 
 
 @dataclass(frozen=True)

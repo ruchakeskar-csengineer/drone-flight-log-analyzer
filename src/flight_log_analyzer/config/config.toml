@@ -59,13 +59,30 @@ sag_drop_cell_v = 0.3
 sag_window_s = 2.0
 
 [vibration]
-# HOW.md 3.3: ArduPilot guidance treats VIBE below ~30 m/s^2 as acceptable
-# (to verify against the current ArduPilot wiki).
+# HOW.md 3.3: vibration at or above this on any axis is flagged. Source: ArduPilot's guide,
+# read 2026-12-22, says levels below 30 m/s^2 are normally acceptable:
+# https://ardupilot.org/copter/docs/common-measuring-vibration.html
 threshold_m_s2 = 30.0
-# HOW.md 3.3: above ~60 m/s^2 is a problem, so severity "high" (to verify, same source).
+# HOW.md 3.3: severity "high" above this. Source: same guide, levels above 60 m/s^2 nearly
+# always cause problems with position or altitude hold.
 high_m_s2 = 60.0
-# HOW.md 3.3: ignore single-sample noise; must last at least this long.
+# HOW.md 3.3: must last at least this long, to ignore single-sample noise. Project choice
+# (to verify). ArduPilot writes VIBE 10 times a second (Copter-4.5.7 source), so 5 readings.
 min_duration_s = 0.5
+# HOW.md 3.3: flagged periods at most this far apart become one event. Project choice (to
+# verify): without it, clipping that comes and goes gives hundreds of tiny events.
+merge_gap_s = 1.0
+# HOW.md 3.3, PX4 only: slower movement than this is not vibration. Source: ArduPilot uses
+# the same 5 Hz (AP_INERTIAL_SENSOR_ACCEL_VIBE_FLOOR_FILT_HZ, Copter-4.5.7).
+px4_highpass_hz = 5.0
+# HOW.md 3.3, PX4 only: vibration is averaged (RMS) over this long. Project choice,
+# measured in M4: with 1 s only 157 of 200 synthetic bursts of 2 to 20 s had a duration
+# within 10%, with 0.25 s all 200 did. To verify on real flights.
+px4_rms_window_s = 0.25
+# HOW.md 3.3, PX4 only: with fewer accelerometer readings per second than this the check is
+# skipped. Project choice (to verify): the sample logs have 200 and 250, and at 100
+# only shaking up to 50 Hz can be seen at all.
+px4_min_rate_hz = 100.0
 
 [storage]
 # Owner decision 2026-12-20 (HOW.md 7.2): keep reports until deleted. 0 = never auto-delete.

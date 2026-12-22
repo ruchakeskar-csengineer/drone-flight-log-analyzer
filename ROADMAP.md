@@ -51,11 +51,11 @@ Goal: print the messages the detectors need, from one real log of each format.
 ### M4: Vibration spike detector with tests (2 days)
 
 **Done when:**
-- [ ] ArduPilot `VIBE` rule works, including clip counting
-- [ ] PX4 computed vibration works and is labeled **experimental** in the output
-- [ ] Injected bursts are detected within tolerance; a clean flight gives zero vibration events
-- [ ] Threshold sources are written in `config.toml` comments **(v0.2)**
-- [ ] Both real logs run without error
+- [x] ArduPilot `VIBE` rule works, including clip counting
+- [x] PX4 computed vibration works and is labeled **experimental** in the output
+- [x] Injected bursts are detected within tolerance; a clean flight gives zero vibration events. Result: 200 of 200 for bursts of 2 to 20 s, for both formats. Bursts of 1 to 2 s: all found, but only 138 of 200 (ArduPilot) and 95 of 200 (PX4) with the duration within 10% (HOW.md 3.3)
+- [x] Threshold sources are written in `config.toml` comments **(v0.2)**
+- [x] Both real logs run without error
 
 ### M5: Timeline, fault list, and map (3 days)
 
