@@ -18,6 +18,13 @@ class ConfigError(ValueError):
 
 
 @dataclass(frozen=True)
+class ParserConfig:
+    """Settings for the log readers (HOW.md section 4)."""
+
+    gap_warning_s: float
+
+
+@dataclass(frozen=True)
 class GpsDropoutConfig:
     """Thresholds for the GPS dropout detector (HOW.md 3.1)."""
 
@@ -74,6 +81,7 @@ class ReportConfig:
 class AppConfig:
     """All settings, one attribute per section of config.toml."""
 
+    parser: ParserConfig
     gps_dropout: GpsDropoutConfig
     battery_sag: BatterySagConfig
     vibration: VibrationConfig
@@ -136,6 +144,7 @@ def load_config(path: Path | str | None = None) -> AppConfig:
     if unknown:
         raise ConfigError(f"Unknown section(s): {', '.join(unknown)}")
     classes = {
+        "parser": ParserConfig,
         "gps_dropout": GpsDropoutConfig,
         "battery_sag": BatterySagConfig,
         "vibration": VibrationConfig,

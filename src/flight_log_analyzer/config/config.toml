@@ -4,16 +4,24 @@
 # against firmware docs or real flights. Detectors read these values; they
 # never hard-code their own. See HOW.md section 3.
 
+[parser]
+# HOW.md section 4: warn when a detector's messages stop for longer than this.
+# Project choice; normal GPS spacing in the sample logs is 0.05 to 0.2 s.
+gap_warning_s = 1.0
+
 [gps_dropout]
-# HOW.md 3.1: a 3D fix is what navigation needs. Fix type below this = dropout.
-# Scale used by both firmwares in M1 samples: 3 = 3D fix (ArduPilot GPS.Status,
-# PX4 vehicle_gps_position.fix_type). Verified in the M1 sample logs only.
+# Project detection rules, HOW.md 3.1: fix type below 3 (no 3D fix) = dropout.
+# Verified in source: ArduPilot AP_GPS.h (Copter-4.5.7) has 2 = 2D, 3 = 3D;
+# PX4 v1.15.0 EKF2 gps_checks.cpp also fails its fix check when fix_type < 3.
 min_fix_type = 3
-# Project detection rules: fewer satellites than this = dropout, even with a 3D fix
-# (to verify how each firmware's own GPS checks use satellite count).
+# Project detection rules, HOW.md 3.1: fewer satellites than this = dropout, even with a 3D fix.
+# Verified in source: both firmwares use 6 in their own GPS checks. ArduPilot EKF3
+# (Copter-4.5.7) fails its pre-flight check when num_sats < 6; PX4 v1.15.0 has
+# EKF2_REQ_NSATS default 6. Both can be changed by the pilot, so it may differ per drone.
 min_sats = 6
-# HOW.md 3.1: dropouts shorter than ~1 s are common and usually harmless because
-# the navigation filter coasts briefly (to verify vs the EKF GPS-timeout behavior).
+# HOW.md 3.1: shorter dropouts are ignored. Rationale: PX4 v1.15.0 EKF2 treats a
+# horizontal aiding source as lost after 1 s without use (no_aid_timeout_max, common.h).
+# The matching ArduPilot timeout is still to verify.
 min_duration_s = 1.0
 # HOW.md 3.1 severity bands: low < 2 s, medium 2-10 s, high > 10 s.
 # Starting bands, to tune with real flights.

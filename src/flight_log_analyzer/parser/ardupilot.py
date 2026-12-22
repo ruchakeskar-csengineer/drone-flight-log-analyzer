@@ -8,13 +8,16 @@ mode name from MODE messages into its ``flightmode`` attribute.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
 from pymavlink import mavutil
 from pymavlink.DFReader import DFReader_binary
 
+from ..models import GpsSample, ModeChange, NormalizedFlight
 from .common import FORMAT_ARDUPILOT, LogSummary, MessageSummary
+from .normalize import build_flight
 
 # Messages the detectors need (ROADMAP M1, HOW.md 2.2).
 DETECTOR_MESSAGES: tuple[str, ...] = ("GPS", "BAT", "VIBE", "MODE")
@@ -120,6 +123,39 @@ def summarize(path: Path | str, wanted: tuple[str, ...] = DETECTOR_MESSAGES) -> 
         duration_s=duration_s,
         messages=messages,
         missing=missing,
+        log_start_us=log_start_us,
         partial=partial,
         warnings=warnings,
     )
+
+
+def load(path: Path | str, gap_warning_s: float) -> NormalizedFlight:
+    """Read a .bin log into the shared model (field mapping: HOW.md 2.2).
+
+    Newer firmware logs several receivers in GPS messages, told apart by the
+    field ``I`` (checked in ArduPilot Copter-4.5.7 source). Only the first
+    receiver is used. The 3.8.2 sample log has no ``I`` field, so every row counts.
+    """
+    summary = summarize(path)
+    start_us = summary.log_start_us or 0
+    rows = read_messages(path, ("GPS", "MODE"))
+    gps_rows = [r for r in rows if r["type"] == "GPS"]
+    first_receiver = min((r.get("I", 0) for r in gps_rows), default=0)
+    gps = [
+        GpsSample(
+            t_s=(r["TimeUS"] - start_us) / 1e6,
+            t_raw_us=r["TimeUS"],
+            fix_type=float(r.get("Status", math.nan)),
+            num_sats=float(r.get("NSats", math.nan)),
+            lat_deg=float(r.get("Lat", math.nan)),  # pymavlink already scales to degrees
+            lon_deg=float(r.get("Lng", math.nan)),
+            alt_m=float(r.get("Alt", math.nan)),
+            hdop=float(r.get("HDop", math.nan)),
+        )
+        for r in gps_rows
+        if r.get("I", 0) == first_receiver
+    ]
+    modes = [
+        ModeChange((r["TimeUS"] - start_us) / 1e6, str(r["mode_name"])) for r in rows if r["type"] == "MODE"
+    ]
+    return build_flight(summary, gps, modes, gap_warning_s)

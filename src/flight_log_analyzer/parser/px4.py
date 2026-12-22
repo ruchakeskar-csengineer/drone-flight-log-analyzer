@@ -9,12 +9,15 @@ with ``timestamp`` in microseconds since boot.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
 from pyulog import ULog
 
+from ..models import GpsSample, ModeChange, NormalizedFlight
 from .common import FORMAT_PX4, LogSummary, MessageSummary
+from .normalize import build_flight
 
 # Topics the detectors need (ROADMAP M1, HOW.md 2.2).
 DETECTOR_TOPICS: tuple[str, ...] = (
@@ -145,6 +148,80 @@ def summarize(path: Path | str, wanted: tuple[str, ...] = DETECTOR_TOPICS) -> Lo
         duration_s=duration_s,
         messages=messages,
         missing=missing,
+        log_start_us=int(start_us),
         partial=partial,
         warnings=warnings,
     )
+
+
+# vehicle_status.nav_state numbers, checked in PX4 source (msg/VehicleStatus.msg)
+# for v1.11.2, v1.12, v1.13, v1.14, v1.15, v1.16 and main. Numbers 7, 8, 9 and 16
+# are left out on purpose: PX4 reused them for different modes between versions.
+NAV_STATE_NAMES: dict[int, str] = {
+    0: "MANUAL",
+    1: "ALTCTL",
+    2: "POSCTL",
+    3: "AUTO_MISSION",
+    4: "AUTO_LOITER",
+    5: "AUTO_RTL",
+    6: "POSITION_SLOW",
+    10: "ACRO",
+    12: "DESCEND",
+    13: "TERMINATION",
+    14: "OFFBOARD",
+    15: "STAB",
+    17: "AUTO_TAKEOFF",
+    18: "AUTO_LAND",
+    19: "AUTO_FOLLOW_TARGET",
+    20: "AUTO_PRECLAND",
+    21: "ORBIT",
+    22: "AUTO_VTOL_TAKEOFF",
+    **{23 + i: f"EXTERNAL{i + 1}" for i in range(8)},
+}
+
+
+def _gps_samples(data: dict[str, Any], start_us: int) -> list[GpsSample]:
+    """Convert vehicle_gps_position columns to SI units, for old and new field names."""
+    stamps = data["timestamp"]
+    n = len(stamps)
+
+    def column(new_name: str, old_name: str = "", old_scale: float = 1.0) -> list[float]:
+        if new_name in data:
+            return [float(v) for v in data[new_name]]
+        if old_name in data:
+            return [float(v) / old_scale for v in data[old_name]]
+        return [math.nan] * n
+
+    columns = zip(
+        stamps,
+        column("fix_type"),
+        column("satellites_used"),
+        column("latitude_deg", "lat", 1e7),
+        column("longitude_deg", "lon", 1e7),
+        column("altitude_msl_m", "alt", 1e3),
+        column("hdop"),
+    )
+    return [GpsSample((int(t) - start_us) / 1e6, int(t), *values) for t, *values in columns]
+
+
+def load(path: Path | str, gap_warning_s: float) -> NormalizedFlight:
+    """Read a .ulg log into the shared model (field mapping: HOW.md 2.2).
+
+    Only instance 0 of each topic is used.
+    """
+    summary = summarize(path)
+    start_us = summary.log_start_us or 0
+    ulog = ULog(str(path), ["vehicle_gps_position", "vehicle_status"])
+    topics = {d.name: d.data for d in ulog.data_list if d.multi_id == 0}
+
+    gps: list[GpsSample] = []
+    if "vehicle_gps_position" in topics:
+        gps = _gps_samples(topics["vehicle_gps_position"], start_us)
+    modes: list[ModeChange] = []
+    if "vehicle_status" in topics:
+        status = topics["vehicle_status"]
+        modes = [
+            ModeChange((int(t) - start_us) / 1e6, NAV_STATE_NAMES.get(int(s), f"nav_state {int(s)}"))
+            for t, s in zip(status["timestamp"], status["nav_state"])
+        ]
+    return build_flight(summary, gps, modes, gap_warning_s)

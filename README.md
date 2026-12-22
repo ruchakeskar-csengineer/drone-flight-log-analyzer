@@ -2,7 +2,7 @@
 
 A Python tool that reads PX4 (`.ulg`) and ArduPilot (`.bin`) flight logs. The goal is to flag GPS dropouts, battery sag and vibration spikes, and produce a one-page PDF report. See [WHY.md](WHY.md), [HOW.md](HOW.md) and [ROADMAP.md](ROADMAP.md).
 
-**Status: milestone M1 (log readers, config, tests, CI).** No detector, report or web UI exists yet. This is a portfolio project, not production software.
+**Status: milestone M2 (log readers and GPS dropout detector).** The battery and vibration detectors, the report and the web UI are not built yet. This is a portfolio project, not production software.
 
 ## Setup
 
@@ -25,6 +25,25 @@ fla dump --all tests/data/ardupilot_plane_3.8.2_test.bin # every message type in
 
 `fla dump` prints the firmware, the duration, and for each message its count, first and last time (seconds from the start of the log) and field names. Exit code 0 = read fine, 1 = partial (cut-off) log, 2 = not a flight log.
 
+### GPS dropout check (Python only for now)
+
+```python
+from flight_log_analyzer.config import load_config
+from flight_log_analyzer.detectors import detect_gps_dropout
+from flight_log_analyzer.parser import load_flight
+
+config = load_config()
+flight = load_flight("flight.ulg", config.parser.gap_warning_s)
+result = detect_gps_dropout(flight, config.gps_dropout)
+print(result.status, result.reason)
+for event in result.events:
+    print(event)
+```
+
+- **Checks:** periods of at least 1 s where the GPS has no 3D fix (fix type below 3) or fewer than 6 satellites. Each event has its time, severity, flight mode, last good position and the reason.
+- **Does not check:** position jumps or spoofing, GPS accuracy (HDOP), a second GPS receiver, or whether the dropout affected the flight. If GPS messages stop completely, you get a warning, not an event.
+- `skipped` means the check could not run. It never means "no faults".
+
 ## Sample logs
 
 Stored in `tests/data/`. Sources, commits and licenses are in [tests/data/README.md](tests/data/README.md):
@@ -36,9 +55,11 @@ Stored in `tests/data/`. Sources, commits and licenses are in [tests/data/README
 
 All thresholds live in [`src/flight_log_analyzer/config/config.toml`](src/flight_log_analyzer/config/config.toml), each with a comment giving its source. A test fails if a value has no comment.
 
-## Known limitations (M1)
+## Known limitations (M2)
 
-- Only reading and summarizing logs is built. The GPS, battery and vibration detectors, timeline, map, PDF report, web UI, storage and sign-in are not built yet (milestones M2 to M8).
+- Only the log readers and the GPS check are built. The battery and vibration detectors, timeline, map, PDF report, web UI, storage and sign-in are not built yet (milestones M3 to M8).
+- **The GPS check has not been proven on a real dropout.** It was tested on synthetic flights and on a real PX4 log with a fault written into it. The two real sample logs contain no dropout, and together they hold under 8 s of data.
+- GPS readings come about every 0.2 s, so faults of 1 to 2 s are sometimes missed or measured with more than 10% error. The receiver's normal start-up search is reported as a dropout if it is in the log.
 - The ArduPilot sample is very short (about 1 s) and from an old firmware (3.8.2-dev). A longer, recent ArduPilot log is still needed.
 - Tested only on the three sample logs above, so other firmware versions may name fields differently. PX4 1.15 already renamed `lat`/`lon`/`alt` in `vehicle_gps_position`.
 - PX4 firmware version is decoded from `ver_sw_release`; the byte layout is still to verify against PX4 docs.

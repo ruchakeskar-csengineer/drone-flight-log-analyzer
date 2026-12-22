@@ -24,19 +24,19 @@ Goal: print the messages the detectors need, from one real log of each format.
 - [x] A non-log file gives a clear error (one test)
 - [x] One public sample log per format is stored in `tests/data/`, with its source and license noted for the README **(v0.2)**
 - [x] `config/config.toml` exists and loads into dataclasses (built-in `tomllib`); every value has a source or rationale comment **(v0.2)**
-- [ ] CI (GitHub Actions) runs `pytest` on every push and passes **(v0.2)** (workflow written; not yet run on GitHub)
+- [x] CI (GitHub Actions) runs `pytest` on every push and passes **(v0.2)**
 - [x] `pytest` passes for the parser tests
 
 ### M2: GPS dropout detector with tests (2 days)
 
 **Done when:**
-- [ ] Detector follows the rule and defaults in HOW.md section 3.1, including the satellite rule (`num_sats < min_sats`, default 6) **(v0.2)**
-- [ ] Unit tests cover a fix-type dropout, a low-satellite dropout, and both at once
-- [ ] All GPS unit tests from HOW.md section 5 pass
-- [ ] At least 95% of injected GPS faults in the synthetic set are found, with timing within tolerance (±0.5 s start, ±10% duration)
-- [ ] A clean synthetic flight gives zero GPS events
-- [ ] Runs without error on both real sample logs
-- [ ] Each event has every output field from section 3.1
+- [x] Detector follows the rule and defaults in HOW.md section 3.1, including the satellite rule (`num_sats < min_sats`, default 6) **(v0.2)**
+- [x] Unit tests cover a fix-type dropout, a low-satellite dropout, and both at once
+- [x] All GPS unit tests from HOW.md section 5 pass
+- [x] At least 95% of injected GPS faults in the synthetic set are found, with timing within tolerance (±0.5 s start, ±10% duration). Result: 200 of 200 for faults of 2 to 20 s. Faults of 1 to 2 s: 197 of 200 found, 186 within the duration tolerance (HOW.md 3.1)
+- [x] A clean synthetic flight gives zero GPS events
+- [x] Runs without error on both real sample logs
+- [x] Each event has every output field from section 3.1
 
 ### M3: Battery sag detector with tests (2 days)
 
