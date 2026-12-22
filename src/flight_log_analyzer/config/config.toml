@@ -29,18 +29,33 @@ severity_medium_s = 2.0
 severity_high_s = 10.0
 
 [battery_sag]
-# HOW.md 3.2: 3.5 V per cell is a common LiPo low-voltage cutoff under load
-# (to verify against the pack's datasheet; packs differ).
+# All voltages here are per cell: pack voltage divided by the cell count, which comes
+# from the log (PX4) or, if the log has none (ArduPilot), from the user.
+# HOW.md 3.2 Rule A: low voltage under load. Rationale: PX4 v1.15.0 describes a "steep
+# dropoff at 3.5V" and treats a cell as empty at 3.6 V (src/lib/battery/module.yaml,
+# BAT1_V_EMPTY). Verified in source. Packs differ, so check your pack's datasheet.
 low_cell_v = 3.5
-# HOW.md 3.2: severity "high" below this per-cell voltage (to verify).
+# HOW.md 3.2: severity "high" below this. Source: ArduPilot's tuning guide gives 3.3 V per
+# cell as the minimum for standard LiPos (MOT_BAT_VOLT_MIN), read 2026-12-22:
+# https://ardupilot.org/copter/docs/setting-up-for-tuning.html
 critical_cell_v = 3.3
-# HOW.md 3.2: ignore readings below this current, to filter sensor noise on the ground.
+# HOW.md 3.2: a typical reading above this means the cell count is too small, so the
+# battery is not checked. Rationale: a full LiPo cell is 4.2 V and a high-voltage LiPo cell
+# about 4.35 V (the second figure is to verify), plus a small margin.
+max_cell_v = 4.4
+# HOW.md 3.2: below this current the drone counts as not under load. Project choice (to
+# verify): the drones in the real sample logs, not flying, mostly read 0 to 2 A.
 min_current_a = 2.0
-# HOW.md 3.2: low voltage must last this long to count (Rule A).
+# HOW.md 3.2: low voltage must last this long to count (Rule A). Project choice (to verify).
+# ArduPilot waits longer before its own failsafe: BATT_LOW_TIMER is 10 s by default
+# (Copter-4.5.7 source), because it takes over the flight and we only flag.
 min_duration_s = 2.0
-# HOW.md 3.2 Rule B: a per-cell drop this large within sag_window_s is flagged.
-# A guess for "too large a drop at steady current"; to verify with a bench test.
+# HOW.md 3.2 Rule B: a per-cell drop this large within sag_window_s, under load, is flagged.
+# A starting guess, to verify with a bench test. For scale, PX4 v1.15.0 expects 0.1 V per
+# cell at full throttle by default and allows 0.07 to 0.5 V (BAT1_V_LOAD_DROP).
 sag_drop_cell_v = 0.3
+# HOW.md 3.2 Rule B: how far back to look for the voltage before the drop. A starting
+# guess, to verify: long enough for a throttle change, short enough to ignore discharge.
 sag_window_s = 2.0
 
 [vibration]

@@ -15,7 +15,7 @@ from typing import Any
 
 from pyulog import ULog
 
-from ..models import GpsSample, ModeChange, NormalizedFlight
+from ..models import BatterySample, GpsSample, ModeChange, NormalizedFlight
 from .common import FORMAT_PX4, LogSummary, MessageSummary
 from .normalize import build_flight
 
@@ -204,14 +204,40 @@ def _gps_samples(data: dict[str, Any], start_us: int) -> list[GpsSample]:
     return [GpsSample((int(t) - start_us) / 1e6, int(t), *values) for t, *values in columns]
 
 
+def _battery_samples(data: dict[str, Any], multi_id: int, start_us: int) -> list[BatterySample]:
+    """Convert battery_status columns, turning PX4's "unknown" values into NaN.
+
+    PX4's message definition (checked in v1.11.2 to v1.16.0) uses 0 V and -1 A for
+    "unknown". ``cell_count`` is the pilot's BATn_N_CELLS setting (checked in v1.15.0
+    battery.cpp), where 0 means "unknown". Readings with ``connected`` = false carry no usable voltage either.
+    """
+    n = len(data["timestamp"])
+    connected = data.get("connected", [1] * n)
+    currents = data.get("current_a", [math.nan] * n)
+    cell_counts = data.get("cell_count", [0] * n)
+    return [
+        BatterySample(
+            t_s=(int(t) - start_us) / 1e6,
+            t_raw_us=int(t),
+            battery_id=multi_id + 1,
+            voltage_v=float(volts) if is_connected and volts > 0 else math.nan,
+            current_a=float(amps) if amps >= 0 else math.nan,
+            cell_count=int(cells) if cells > 0 else None,
+        )
+        for t, volts, amps, is_connected, cells in zip(
+            data["timestamp"], data["voltage_v"], currents, connected, cell_counts
+        )
+    ]
+
+
 def load(path: Path | str, gap_warning_s: float) -> NormalizedFlight:
     """Read a .ulg log into the shared model (field mapping: HOW.md 2.2).
 
-    Only instance 0 of each topic is used.
+    Only instance 0 of the GPS and status topics is used. Every battery is read.
     """
     summary = summarize(path)
     start_us = summary.log_start_us or 0
-    ulog = ULog(str(path), ["vehicle_gps_position", "vehicle_status"])
+    ulog = ULog(str(path), ["vehicle_gps_position", "vehicle_status", "battery_status"])
     topics = {d.name: d.data for d in ulog.data_list if d.multi_id == 0}
 
     gps: list[GpsSample] = []
@@ -224,4 +250,10 @@ def load(path: Path | str, gap_warning_s: float) -> NormalizedFlight:
             ModeChange((int(t) - start_us) / 1e6, NAV_STATE_NAMES.get(int(s), f"nav_state {int(s)}"))
             for t, s in zip(status["timestamp"], status["nav_state"])
         ]
-    return build_flight(summary, gps, modes, gap_warning_s)
+    battery = [
+        sample
+        for dataset in ulog.data_list
+        if dataset.name == "battery_status"
+        for sample in _battery_samples(dataset.data, dataset.multi_id, start_us)
+    ]
+    return build_flight(summary, gps, modes, gap_warning_s, battery)

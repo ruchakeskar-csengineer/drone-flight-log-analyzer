@@ -55,12 +55,12 @@ Parsers produce this object for both formats. Detectors read only this object.
 |---|---|---|
 | `meta` | source_format, firmware_name, firmware_version, vehicle_type, duration_s, warnings[] | Warnings record anything skipped |
 | `gps` | t_s, fix_type, num_sats, lat_deg, lon_deg, alt_m, hdop | Fix type 0-6 means the same in both formats; PX4 can also log 8 = extrapolated (section 3.1) |
-| `battery` | t_s, battery_id, voltage_v, current_a | One row per sample per battery |
+| `battery` | t_s, battery_id, voltage_v, current_a, cell_count | One row per sample per battery. `battery_id` counts from 1 in both formats. `cell_count` is empty if the log does not give it |
 | `vibration` | t_s, vib_x, vib_y, vib_z (m/s²), clip_count | Vibration per axis |
 | `modes` | t_s, mode_name | Flight-mode changes |
 
 **Rules:**
-- **Built so far (M2):** `meta`, `gps` and `modes`, in `models.py`, filled by `parser/` (shared helpers in `parser/normalize.py`). The `battery` and `vibration` tables are added with their detectors in M3 and M4.
+- **Built so far (M3):** `meta`, `gps`, `modes` and `battery`, in `models.py`, filled by `parser/` (shared helpers in `parser/normalize.py`). The `vibration` table is added with its detector in M4.
 - `t_s` = seconds since the first message in the log. The raw timestamp is kept as `t_raw_us`.
 - A missing value is **NaN, never 0**. A 0 V reading looks like a dead battery and causes false alarms.
 - Rows are sorted by time. Duplicate or backwards timestamps are noted in `meta.warnings`.
@@ -78,8 +78,9 @@ Checked on 2026-12-20 against three public logs in `tests/data/`: ArduPlane 3.8.
 | `gps.lat_deg` | `GPS.Lat`, already degrees (pymavlink scales it). **Verified** | 1.11: `lat` integer ÷ 1e7. 1.15: renamed `latitude_deg`, float degrees. **Verified**. The rename version is between 1.11 and 1.15 *(verify exact version)*. |
 | `gps.lon_deg` | `GPS.Lng`, degrees. **Verified** | 1.11: `lon` ÷ 1e7. 1.15: `longitude_deg`. **Verified** |
 | `gps.alt_m` | `GPS.Alt`, metres. **Verified** | 1.11: `alt` integer millimetres ÷ 1000. 1.15: `altitude_msl_m`, metres. **Verified** |
-| `battery.voltage_v` | `BAT.Volt`. **Verified** (3.8.2; newer versions add a battery instance field *(verify)*) | `battery_status.voltage_v`. **Verified**. Two batteries appear as instances 0 and 1. |
-| `battery.current_a` | `BAT.Curr`. **Verified** | `battery_status.current_a`. **Verified**. The simulator log shows -1.0, probably meaning "not measured" *(verify)*. |
+| `battery.voltage_v` | `BAT.Volt`. **Verified** (3.8.2). Several batteries, **verified in source (M3):** up to 4.0 the extra ones are separate messages `BAT2` to `BAT9`; from 4.1 all use `BAT` with a number field, named `Instance` in 4.1 to 4.4 and `Inst` in 4.5 and 4.6. A voltage of 0 is read as missing. | `battery_status.voltage_v`. **Verified**. Two batteries appear as instances 0 and 1. 0 V means "unknown" (**verified in source**, v1.11 to v1.16) and is read as missing, as are rows with `connected` = false. |
+| `battery.current_a` | `BAT.Curr`. **Verified**. Without a current sensor, 4.5.7 writes NaN (**verified in source**). | `battery_status.current_a`. **Verified**. The simulator log shows -1.0, which means "unknown" (**verified in source**, v1.11 to v1.16) and is read as missing. |
+| `battery.cell_count` | Not logged in `BAT`. **Verified in source** (4.5.7). The user enters it. | `battery_status.cell_count`, the pilot's `BATn_N_CELLS` setting. **Verified** (1.11, 1.15). 0 means "unknown" and is read as missing. |
 | `vibration.*` | `VIBE.VibeX`, `VibeY`, `VibeZ`, `Clip0`–`Clip2`. **Verified** (3.8.2; newer versions add an IMU instance field *(verify)*) | Not logged directly. `sensor_combined.accelerometer_m_s2[0..2]` **verified**. `vehicle_imu_status.accel_vibration_metric` also exists in both PX4 logs; what it measures is *(verify)*. |
 | `modes.mode_name` | `MODE.Mode` is a **number**, not a name. **Verified**. pymavlink decodes it using the vehicle type (plane mode 0 = MANUAL, verified). | `vehicle_status.nav_state`, a number. **Verified**. Names come from PX4's own message definition, **verified** in source for v1.11 to v1.16 (M2). Numbers 7, 8, 9 and 16 were reused for different modes between versions, so they are shown as `nav_state 8` instead of a guessed name. |
 
@@ -95,6 +96,7 @@ Checked on 2026-12-20 against three public logs in `tests/data/`: ArduPlane 3.8.
 
 Each detector has this signature:
 `detect_X(flight: NormalizedFlight, cfg: XConfig) -> DetectorResult`
+(`detect_battery_sag` also takes an optional `cell_count`, section 3.2)
 
 Its `cfg` is a dataclass loaded from `config.toml`. **TOML** is a plain-text settings format that allows `#` comments, so every threshold can carry a comment with its source or rationale. Python 3.11+ reads it with the built-in `tomllib` module, so it adds **no new dependency** (chosen over YAML, which would need the PyYAML package). Example:
 
@@ -107,7 +109,7 @@ min_sats = 6          # Source: project detection rules. Both firmwares use 6 in
 retention_days = 0    # Owner decision 2026-12-20: keep reports until deleted. 0 = never auto-delete.
 ```
 
-A `DetectorResult` holds the list of events and a status: **ran**, or **skipped** with a reason (for example, "no BAT messages"). A skipped check is never reported as a passed check.
+A `DetectorResult` holds the list of events and a status: **ran**, or **skipped** with a reason (for example, "no BAT messages"). It can also carry **notes** that say which part of a check did not run. A skipped check is never reported as a passed check.
 
 ### 3.1 GPS dropout
 
@@ -125,15 +127,19 @@ A `DetectorResult` holds the list of events and a status: **ran**, or **skipped*
 
 | Item | Detail |
 |---|---|
-| **Input fields** | `battery.voltage_v` (`BAT.Volt` / `battery_status.voltage_v`), `battery.current_a` (`BAT.Curr` / `battery_status.current_a`), `battery.battery_id`. Config input: `cell_count` (required). |
+| **Input fields** | `battery.voltage_v` (`BAT.Volt` / `battery_status.voltage_v`), `battery.current_a` (`BAT.Curr` / `battery_status.current_a`), `battery.battery_id`. `battery.cell_count` (`battery_status.cell_count`, PX4 only). Extra input: `cell_count`, the manual fallback. |
+| **Cell count** | **Owner decision (2026-12-22):** read it from the log when it is there; the user enters it when it is not. PX4 logs it if the pilot set it. ArduPilot does not, so for `.bin` logs it must be entered: one number, or one per battery such as `{1: 6, 2: 12}`. If both are there and disagree, the log's value is used and a note says so. With neither, the detector stops with a clear error. It is an argument, not a value in `config.toml`, because it belongs to the drone and not to the rule. |
 | **Per-cell voltage** | `voltage_v ÷ cell_count` |
-| **Rule A: low voltage under load** | Event when per-cell voltage < `low_cell_v` **and** `current_a >= min_current_a` for at least `min_duration_s`. |
-| **Rule B: sag drop** | Event when per-cell voltage falls by at least `sag_drop_cell_v` within `sag_window_s` while current is at or above `min_current_a`. |
-| **Default thresholds** | `low_cell_v = 3.5` · `min_current_a = 2.0` · `min_duration_s = 2.0` · `sag_drop_cell_v = 0.3` · `sag_window_s = 2.0` |
-| **Why these values** | 3.5 V per cell is a common low-voltage cutoff for LiPo packs under load *(verify against your pack's datasheet; packs differ)*. `min_current_a` filters out sensor noise on the ground. 0.3 V per cell in 2 s is a guess for "too large a drop at steady current", to be checked with a bench test *(verify)*. |
-| **Severity** | medium = Rule A, sustained. high = per-cell voltage below 3.3 V *(verify)*. low = Rule B only. |
-| **Output fields** | `start_s`, `end_s`, `duration_s`, `min_cell_v`, `peak_current_a`, `severity`, `flight_mode`, `lat_deg`, `lon_deg` |
-| **Known limitations** | The user **must enter the cell count**. We will not guess it from voltage, because a wrong guess gives silent wrong results. Voltage always drops under load, so events are flags, not verdicts. If the current sensor is missing (`current_a` = 0), only the voltage-based rule works. Multiple batteries are reported by `battery_id`. |
+| **Under load** | `current_a >= min_current_a` |
+| **Rule A: low voltage under load** | Event when per-cell voltage < `low_cell_v` under load for at least `min_duration_s`. It ends when the voltage is back or the load stops. |
+| **Rule B: sag drop** | Event when per-cell voltage falls by at least `sag_drop_cell_v` within `sag_window_s`, comparing only readings under load, so motors starting from idle do not count. It ends when the voltage is back to less than that drop, or the load stops. |
+| **Both rules at once** | Overlapping events on the same battery are reported as one, with `rule` = `both`. |
+| **Default thresholds** | `low_cell_v = 3.5` · `critical_cell_v = 3.3` · `min_current_a = 2.0` · `min_duration_s = 2.0` · `sag_drop_cell_v = 0.3` · `sag_window_s = 2.0` · `max_cell_v = 4.4` (cell-count check, not a fault rule) |
+| **Why these values** | **Verified in source (M3):** PX4 v1.15.0 describes a "steep dropoff at 3.5V" and treats a cell as empty at 3.6 V by default (`BAT1_V_EMPTY`). **Verified in docs (M3):** ArduPilot's [tuning guide](https://ardupilot.org/copter/docs/setting-up-for-tuning.html) gives 3.3 V per cell as the minimum for standard LiPos. Packs differ, so check the datasheet. **Still our own choices** *(verify)*: 2 A as "under load", 2 s as the minimum time (ArduPilot's own low-battery failsafe waits 10 s by default, verified in Copter-4.5.7), and 0.3 V per cell in 2 s as "too large a drop". For scale, PX4 v1.15.0 expects 0.1 V per cell at full throttle by default and allows 0.07 to 0.5 V (`BAT1_V_LOAD_DROP`). A bench test should settle it. |
+| **Severity** | high = per-cell voltage below `critical_cell_v`, by either rule. medium = Rule A. low = Rule B only. |
+| **Output fields** | `start_s`, `end_s`, `duration_s`, `severity`, `flight_mode` at start, last known `lat_deg` / `lon_deg`. In `details`: `battery_id`, `cell_count`, `cell_count_source` (`log` or `entered`), `rule` (`low_voltage`, `sag_drop` or `both`), `min_cell_v`, `peak_current_a`, `recovered` (false = the log ended during the sag) |
+| **Missing data** | No battery messages: **skipped**. No current data (all readings missing or 0): only Rule A runs, on voltage alone, and the result carries a note. A battery without usable voltage is named in the notes. |
+| **Known limitations** | The result is only as good as the **cell count**. The one in a PX4 log is a setting the pilot typed in, so it can be wrong too. We do not guess it from voltage, because a wrong guess gives silent wrong results. A count that is much too small is noticed (more than `max_cell_v` per cell) and that battery is not checked. A count that is slightly wrong is not noticed: 11 instead of 12 looks normal. Voltage always drops under load, so events are flags, not verdicts, and a hard climb can trigger Rule B. In 200 random synthetic sags of 2 to 20 s, all were found with duration within 10%, both at 10 readings per second and at 3.3 (the rates in the ArduPilot and PX4 sample logs). **Sags of 1 to 2 s are often missed:** 104 of 200 were found, because Rule A needs 2 s. One faulty low reading can trigger Rule B, which has no minimum duration. If the voltage never recovers after a sudden drop, that event lasts until the load ends, and a later low-voltage period becomes part of it. A battery that disconnects in flight gives no event, since the readings stop being valid. |
 
 ### 3.3 Vibration spike
 

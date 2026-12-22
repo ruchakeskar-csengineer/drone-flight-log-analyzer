@@ -41,12 +41,12 @@ Goal: print the messages the detectors need, from one real log of each format.
 ### M3: Battery sag detector with tests (2 days)
 
 **Done when:**
-- [ ] Rules A (low voltage under load) and B (sag drop) are implemented and configurable
-- [ ] Running without a `cell_count` gives a clear error, not a guess
-- [ ] Missing `BAT` data gives a **skipped** status with a reason
-- [ ] Unit tests cover each severity level
-- [ ] Injected sags are detected within tolerance; a clean flight gives zero battery events
-- [ ] Note in the report when current data is missing, so only the voltage rule ran
+- [x] Rules A (low voltage under load) and B (sag drop) are implemented and configurable
+- [x] The cell count is read from the log when it is there (PX4); otherwise it must be entered, and leaving it out gives a clear error, not a guess (owner decision 2026-12-22, which settles open question 4 below)
+- [x] Missing `BAT` data gives a **skipped** status with a reason
+- [x] Unit tests cover each severity level
+- [x] Injected sags are detected within tolerance; a clean flight gives zero battery events. Result: 200 of 200 for sags of 2 to 20 s. Sags of 1 to 2 s: 104 of 200 found, because Rule A needs 2 s (HOW.md 3.2)
+- [x] Note when current data is missing, so only the voltage rule ran. The detector returns the note in `DetectorResult.notes`; printing it is part of the report in M6
 
 ### M4: Vibration spike detector with tests (2 days)
 

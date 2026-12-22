@@ -1,5 +1,5 @@
 {
-  "about": "Expected answers for the synthetic GPS flight. Faults are injected at these times; tests compare them with what the detector finds.",
+  "about": "Expected answers for the synthetic GPS and battery flights. Faults are injected at these times; tests compare them with what the detector finds.",
   "flight_duration_s": 180.0,
   "gps_rate_hz": 5.0,
   "gps_faults": [
@@ -8,5 +8,12 @@
     {"start_s": 60.0, "duration_s": 5.0, "fix_type": 0, "num_sats": 0, "reason": "both", "severity": "medium"},
     {"start_s": 90.0, "duration_s": 12.0, "fix_type": 2, "num_sats": 5, "reason": "both", "severity": "high"},
     {"start_s": 130.0, "duration_s": 1.6, "fix_type": 1, "num_sats": 3, "reason": "both", "severity": "low"}
+  ],
+  "battery_cells": 4,
+  "battery_rate_hz": 10.0,
+  "battery_faults": [
+    {"start_s": 30.0, "duration_s": 3.0, "drop_cell_v": 0.35, "current_a": 40.0, "rule": "sag_drop", "severity": "low"},
+    {"start_s": 80.0, "duration_s": 5.0, "drop_cell_v": 0.5, "current_a": 50.0, "rule": "both", "severity": "medium"},
+    {"start_s": 130.0, "duration_s": 8.0, "drop_cell_v": 0.65, "current_a": 60.0, "rule": "both", "severity": "high"}
   ]
 }

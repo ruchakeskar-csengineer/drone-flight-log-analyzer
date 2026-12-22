@@ -41,6 +41,7 @@ class BatterySagConfig:
 
     low_cell_v: float
     critical_cell_v: float
+    max_cell_v: float
     min_current_a: float
     min_duration_s: float
     sag_drop_cell_v: float

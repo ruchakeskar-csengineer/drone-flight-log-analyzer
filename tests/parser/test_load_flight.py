@@ -1,11 +1,11 @@
-"""Both readers fill the shared model, and the GPS detector runs on the public logs."""
+"""Both readers fill the shared model, and the detectors run on the public logs."""
 
 import math
 
 import pytest
 
 from flight_log_analyzer.config import load_config
-from flight_log_analyzer.detectors import detect_gps_dropout
+from flight_log_analyzer.detectors import detect_battery_sag, detect_gps_dropout
 from flight_log_analyzer.models import GpsSample, ModeChange, NormalizedFlight
 from flight_log_analyzer.parser import NotAFlightLogError, load_flight
 from flight_log_analyzer.parser.common import LogSummary
@@ -61,6 +61,48 @@ def test_simulator_log_start_up_search_is_reported(px4_sitl_ulg):
     assert event.details["reason"] == "fix_type"
     assert event.details["had_good_gps_before"] is False
     assert math.isnan(event.lat_deg)
+
+
+def test_ardupilot_battery_readings(ardupilot_bin):
+    battery = load(ardupilot_bin).battery
+    assert len(battery) == 8
+    assert (battery[0].t_raw_us, battery[0].battery_id) == (81876092, 1)
+    assert battery[0].voltage_v == pytest.approx(12.39566)
+    assert battery[0].current_a == pytest.approx(1.166)
+    assert battery[0].cell_count is None  # ArduPilot does not log it
+
+
+def test_px4_battery_readings_with_two_batteries(px4_ulg):
+    battery = load(px4_ulg).battery
+    assert [sum(s.battery_id == n for s in battery) for n in (1, 2)] == [21, 21]
+    assert battery[0].voltage_v == pytest.approx(23.34875)
+    assert battery[1].voltage_v == pytest.approx(49.74493)
+    assert (battery[0].cell_count, battery[1].cell_count) == (6, 12)
+
+
+def test_px4_unknown_current_is_nan_not_minus_one(px4_sitl_ulg):
+    battery = load(px4_sitl_ulg).battery
+    assert len(battery) == 157
+    assert all(math.isnan(s.current_a) for s in battery)
+
+
+def test_real_logs_have_no_battery_sag(ardupilot_bin, px4_ulg):
+    """Hand-checked: no reading is below 3.88 V per cell in either log.
+
+    The PX4 log gives its own cell counts (6 and 12). The ArduPilot log has none;
+    3 is our reading of its 12.4 V.
+    """
+    for path, cells in ((ardupilot_bin, 3), (px4_ulg, None)):
+        flight = load(path)
+        assert all(s.voltage_v / (s.cell_count or cells) > 3.88 for s in flight.battery)
+        result = detect_battery_sag(flight, CONFIG.battery_sag, cells)
+        assert (result.status, result.events, result.notes) == ("ran", (), ())
+
+
+def test_simulator_log_runs_only_the_low_voltage_rule(px4_sitl_ulg):
+    result = detect_battery_sag(load(px4_sitl_ulg), CONFIG.battery_sag)
+    assert (result.status, result.events) == ("ran", ())
+    assert "no current data" in result.notes[0]
 
 
 def test_non_log_file_is_rejected(tmp_path):

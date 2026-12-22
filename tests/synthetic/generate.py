@@ -1,9 +1,10 @@
-"""Make synthetic flights with GPS faults at known times.
+"""Make synthetic flights with GPS and battery faults at known times.
 
 Three kinds, from fastest to most realistic:
 - ``make_flight``: a NormalizedFlight in memory, for detector rule tests.
 - ``write_bin``: a small ArduPilot .bin file, so the real parser runs too.
-- ``inject_px4_gps_fault``: a copy of a real .ulg with some GPS bytes changed.
+- ``inject_px4_gps_fault`` and ``inject_px4_battery_fault``: a copy of a real .ulg
+  with some bytes changed.
 """
 
 from __future__ import annotations
@@ -11,13 +12,13 @@ from __future__ import annotations
 import json
 import random
 import struct
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from pyulog import ULog
 
-from flight_log_analyzer.models import FlightMeta, GpsSample, ModeChange, NormalizedFlight
+from flight_log_analyzer.models import BatterySample, FlightMeta, GpsSample, ModeChange, NormalizedFlight
 
 FAULTS_JSON = Path(__file__).parent / "faults.json"
 
@@ -69,6 +70,61 @@ def make_flight(
     return NormalizedFlight(meta, tuple(gps_rows(duration_s, faults, **gps_options)), tuple(modes))
 
 
+# --- Battery ---------------------------------------------------------------
+IDLE_A, HOVER_A = 0.5, 15.0
+IDLE_S = 5.0  # motors idle for the first and last 5 s
+LOAD_DROP_CELL_V = 0.1  # PX4's default for the drop at full throttle (BAT1_V_LOAD_DROP)
+
+
+@dataclass(frozen=True)
+class BatteryFault:
+    """From ``start_s`` for ``duration_s`` each cell reads ``drop_cell_v`` lower."""
+
+    start_s: float
+    duration_s: float
+    drop_cell_v: float
+    current_a: float = 40.0
+
+
+def battery_rows(
+    duration_s: float,
+    faults: Sequence[BatteryFault] = (),
+    cells: int = 4,
+    rate_hz: float = 10.0,
+    full_cell_v: float = 4.1,
+    used_cell_v: float = 0.2,
+    noise_cell_v: float = 0.0,
+    jitter_s: float = 0.0,
+    seed: int = 0,
+    battery_id: int = 1,
+) -> list[BatterySample]:
+    """Battery readings for idle, hover, idle, with faults applied.
+
+    Per-cell voltage falls steadily from ``full_cell_v`` by ``used_cell_v`` over the
+    flight, and by ``LOAD_DROP_CELL_V`` more while hovering, as a healthy pack does.
+    """
+    rng = random.Random(seed)
+    rows = []
+    for i in range(int(duration_s * rate_hz) + 1):
+        t = round(i / rate_hz + (rng.uniform(-jitter_s, jitter_s) if i else 0.0), 6)
+        hovering = IDLE_S <= t < duration_s - IDLE_S
+        cell_v = full_cell_v - used_cell_v * t / duration_s - (LOAD_DROP_CELL_V if hovering else 0.0)
+        current = HOVER_A if hovering else IDLE_A
+        for f in faults:
+            if f.start_s <= t < f.start_s + f.duration_s:
+                cell_v, current = cell_v - f.drop_cell_v, f.current_a
+        cell_v += rng.uniform(-noise_cell_v, noise_cell_v)
+        rows.append(BatterySample(t, BOOT_US + round(t * 1e6), battery_id, cell_v * cells, current))
+    return rows
+
+
+def make_battery_flight(rows: Sequence[BatterySample], modes: Sequence[ModeChange] = ()) -> NormalizedFlight:
+    """A flight in memory with these battery readings and good GPS."""
+    duration_s = rows[-1].t_s if rows else 0.0
+    meta = FlightMeta("synthetic", "synthetic", None, duration_s)
+    return NormalizedFlight(meta, tuple(gps_rows(duration_s, ())), tuple(modes), tuple(rows))
+
+
 # --- ArduPilot .bin -------------------------------------------------------
 # Layout checked in pymavlink/DFReader.py: every message is A3 95 <type id>
 # then its packed fields; FMT messages (type 128) describe the other types.
@@ -79,6 +135,10 @@ _TYPES = {
     "MSG": (10, "QZ", "<Q64s", "TimeUS,Message"),
     "GPS": (11, "QBBcLLe", "<QBBhiii", "TimeUS,Status,NSats,HDop,Lat,Lng,Alt"),
     "GPSI": (12, "QBBBcLLe", "<QBBBhiii", "TimeUS,I,Status,NSats,HDop,Lat,Lng,Alt"),
+    "BAT": (14, "Qff", "<Qff", "TimeUS,Volt,Curr"),
+    "BAT2": (15, "Qff", "<Qff", "TimeUS,Volt,Curr"),
+    "BAT_Instance": (16, "QBff", "<QBff", "TimeUS,Instance,Volt,Curr"),
+    "BAT_Inst": (17, "QBff", "<QBff", "TimeUS,Inst,Volt,Curr"),
     "MODE": (13, "QMBB", "<QbBB", "TimeUS,Mode,ModeNum,Rsn"),
 }
 
@@ -88,11 +148,15 @@ def write_bin(
     rows: Sequence[GpsSample],
     modes: Sequence[tuple[float, int]] = ((0.0, 5),),
     second_receiver: Sequence[GpsSample] | None = None,
+    battery: Sequence[BatterySample] = (),
+    battery_field: str | None = "Inst",
 ) -> Path:
-    """Write an ArduCopter-style .bin with GPS and MODE messages.
+    """Write an ArduCopter-style .bin with GPS, MODE and (if given) BAT messages.
 
     ``modes`` holds (time, copter mode number); 5 = LOITER, 6 = RTL. With
     ``second_receiver`` the GPS messages get the newer ``I`` (receiver) field.
+    ``battery_field`` is the name of the battery number in BAT, which changed between
+    versions: "Inst", "Instance", or None for the old separate BAT and BAT2 messages.
     """
     gps_kind = "GPS" if second_receiver is None else "GPSI"
     out = bytearray()
@@ -104,9 +168,14 @@ def write_bin(
         return _HEAD + bytes([_TYPES[kind][0]]) + struct.pack(_TYPES[kind][2], *values)
 
     fmt(128, 3 + _FMT.size, "FMT", "BBnNZ", "Type,Length,Name,Format,Columns")
-    for kind in ("MSG", gps_kind, "MODE"):
+    if battery_field is None:
+        battery_kinds = {1: "BAT", 2: "BAT2"}
+    else:
+        battery_kinds = dict.fromkeys((1, 2), f"BAT_{battery_field}")
+    used_battery_kinds = dict.fromkeys(battery_kinds[s.battery_id] for s in battery)
+    for kind in ("MSG", gps_kind, "MODE", *used_battery_kinds):
         type_id, codes, layout, columns = _TYPES[kind]
-        fmt(type_id, 3 + struct.calcsize(layout), kind[:3] if kind == "GPSI" else kind, codes, columns)
+        fmt(type_id, 3 + struct.calcsize(layout), {"GPSI": "GPS"}.get(kind, kind.split("_")[0]), codes, columns)
 
     timed = [(BOOT_US, message("MSG", BOOT_US, b"ArduCopter V4.5.7 (synthetic)"))]
     for t, number in modes:
@@ -119,6 +188,11 @@ def write_bin(
                 gps_kind, s.t_raw_us, *instance, int(s.fix_type), int(s.num_sats), round(s.hdop * 100),
                 round(s.lat_deg * 1e7), round(s.lon_deg * 1e7), round(s.alt_m * 100),
             )))
+    for b in battery:
+        number = () if battery_field is None else (b.battery_id - 1,)
+        timed.append((b.t_raw_us, message(
+            battery_kinds[b.battery_id], b.t_raw_us, *number, b.voltage_v, b.current_a
+        )))
     for _, data in sorted(timed, key=lambda item: item[0]):
         out.extend(data)
     path.write_bytes(out)
@@ -132,15 +206,17 @@ _TYPE_SIZES = {
 }  # fmt: skip
 
 
-def inject_px4_gps_fault(src: Path, dest: Path, fault: GpsFault) -> int:
-    """Copy a real .ulg, overwriting fix type and satellites during ``fault``.
+def _overwrite_ulg(
+    src: Path, dest: Path, topic: str, start_s: float, duration_s: float, values: Mapping[str, tuple[str, float]]
+) -> int:
+    """Copy a real .ulg, overwriting fields of ``topic`` (instance 0) in a time range.
 
-    Returns the number of GPS records changed. Everything else stays byte for
-    byte the same. ULog layout (checked in pyulog/core.py): 16-byte header, then
-    messages of uint16 size, uint8 type, payload. An "A" message gives a topic
-    its id; "D" messages carry that id and the topic's packed fields.
+    ``values`` maps a field name to its struct code and new value. Returns the
+    number of records changed. Everything else stays byte for byte the same.
+    ULog layout (checked in pyulog/core.py): 16-byte header, then messages of
+    uint16 size, uint8 type, payload. An "A" message gives a topic its id; "D"
+    messages carry that id and the topic's packed fields.
     """
-    topic = "vehicle_gps_position"
     ulog = ULog(str(src), [topic])
     offsets, position = {}, 0
     for type_name, array_size, field_name in ulog.message_formats[topic].fields:
@@ -157,10 +233,24 @@ def inject_px4_gps_fault(src: Path, dest: Path, fault: GpsFault) -> int:
         elif kind == ord("D") and struct.unpack_from("<H", data, body)[0] == topic_id:
             fields = body + 2
             t = (struct.unpack_from("<Q", data, fields + offsets["timestamp"])[0] - ulog.start_timestamp) / 1e6
-            if fault.start_s <= t < fault.start_s + fault.duration_s:
-                data[fields + offsets["fix_type"]] = int(fault.fix_type)
-                data[fields + offsets["satellites_used"]] = int(fault.num_sats)
+            if start_s <= t < start_s + duration_s:
+                for name, (code, value) in values.items():
+                    struct.pack_into("<" + code, data, fields + offsets[name], value)
                 changed += 1
         pos = body + size
     dest.write_bytes(data)
     return changed
+
+
+def inject_px4_gps_fault(src: Path, dest: Path, fault: GpsFault) -> int:
+    """Copy a real .ulg with fix type and satellites overwritten during ``fault``."""
+    values = {"fix_type": ("B", int(fault.fix_type)), "satellites_used": ("B", int(fault.num_sats))}
+    return _overwrite_ulg(src, dest, "vehicle_gps_position", fault.start_s, fault.duration_s, values)
+
+
+def inject_px4_battery_fault(
+    src: Path, dest: Path, start_s: float, duration_s: float, voltage_v: float, current_a: float
+) -> int:
+    """Copy a real .ulg with battery 1 reading these values for ``duration_s``."""
+    values = {"voltage_v": ("f", voltage_v), "current_a": ("f", current_a)}
+    return _overwrite_ulg(src, dest, "battery_status", start_s, duration_s, values)
