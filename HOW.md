@@ -65,7 +65,7 @@ Parsers produce this object for both formats. Detectors read only this object.
 - `t_s` = seconds since the first message in the log. The raw timestamp is kept as `t_raw_us`.
 - A missing value is **NaN, never 0**. A 0 V reading looks like a dead battery and causes false alarms.
 - Rows are sorted by time. Duplicate or backwards timestamps are noted in `meta.warnings`.
-- Every **Event** has: `type`, `start_s`, `end_s`, `duration_s`, `severity` (low / medium / high), `lat_deg`, `lon_deg`, `flight_mode`, and `details` (a dictionary of detector-specific values).
+- Every **Event** has: `type`, `start_s`, `end_s`, `duration_s`, `severity` (low / medium / high), `lat_deg`, `lon_deg`, `flight_mode`, and `details` (a dictionary of detector-specific values). It also carries `evidence` (each comparison that got it flagged: measured value, limit, setting name, and the log reading with its raw timestamp) and `severity_reasons`.
 - Every **report** also carries `requested_by` (the signed-in user's email, or "local run" from the command line) and `app_name` (from `config.toml`, placeholder `[App name]`).
 
 ### 2.2 Field mapping (checked in M1)
@@ -92,6 +92,10 @@ Checked on 2026-12-20 against three public logs in `tests/data/`: ArduPlane 3.8.
 - Both tools use the same libraries as our readers, so the check proves our readers pass values through unchanged. It does not prove the logged values are physically correct.
 - If a field name differs in a new log, we update this table, not the code guess.
 - Some PX4 topics have a first record stamped before the log start (seen in both PX4 logs), so their times show as negative. This is most likely the last value published before logging began *(verify)*.
+
+### 2.4 Cross-check in every report
+
+**Owner decision (2026-12-23).** `parser/cross_check.py` reads the log a second time with pymavlink or pyulog alone and compares every GPS, battery and vibration reading the checks used, plus each reading quoted as evidence for a fault. Values further apart than `cross_check.relative_tolerance`, and missing or extra rows, are mismatches and are shown at the top of the report. If the comparison fails, the report says "not run (error)". It has the same limit as section 2.3: our readers use the same libraries. Flight mode names and computed PX4 vibration are not covered.
 
 ## 3. Detectors
 
@@ -158,6 +162,8 @@ A `DetectorResult` holds the list of events and a status: **ran**, or **skipped*
 | **Missing data** | Neither vibration levels nor accelerometer readings, or readings too far apart (`px4_min_rate_hz`): **skipped**. No clip count, or an IMU whose levels are always 0: a note says what was not checked. Every PX4 result carries a note starting with "EXPERIMENTAL". |
 | **Known limitations** | Landing impacts and sudden stick input can look like vibration, so events are **candidates** to review. Results depend on how the sensor is mounted. **ArduPilot:** in 200 random synthetic bursts of 2 to 20 s, all were found with duration within 10%. For 1 to 2 s all 200 were found but only 138 had the right duration, because VIBE fades out over a few tenths of a second and is logged about 10 times a second (Copter-4.5.7, **verified in source**; 25 in the ArduPlane sample). **PX4:** in 200 random synthetic bursts of 2 to 20 s, all were found with duration within 10%. For 1 to 2 s all 200 were found but only 95 had the right duration, because the averaging window blurs the edges. **PX4 can under-read or miss fast shaking:** each logged reading is an average since the one before (**verified in source**), about 5 ms in the real sample. By calculation, that keeps about 64% of shaking at 100 Hz and 30% at 150 Hz. The synthetic bursts do not model this. There is no frequency (FFT) analysis, so the tool cannot identify a propeller imbalance. |
 
+**Severity settings (owner decision 2026-12-23):** the level each finding gives is set in `config.toml` (`severity_*` keys in `[battery_sag]` and `[vibration]`; for GPS the two duration limits). If several findings apply, the worst counts. The defaults are the levels in the tables above.
+
 ### 3.4 Report page: fault list, timeline and map (M5)
 
 `fla analyze LOG` runs all checks (`analysis.py`) and writes one HTML file. Each fault has the same number in the list, on the timeline and on the map.
@@ -166,12 +172,23 @@ A `DetectorResult` holds the list of events and a status: **ran**, or **skipped*
 |---|---|
 | **Checks table** | One line per check: ran, skipped or error, with the reason and all `notes`. The sentence at the top names every check that did not run. |
 | **Fault list** | All events in time order: start, duration, severity, flight mode, last known position, and what happened in words. |
+| **Source file** | File name, size, SHA-256 hash (Python's built-in `hashlib`) and the time it was calculated. |
+| **Why each fault was flagged** | Rule-based explainability: the `evidence` of each event in words. No machine learning. |
+| **Cross-check** | The result of section 2.4, one line per value. |
 | **Timeline** | An SVG drawing with one lane per check. Severity is shown by color, bar height and a letter, so it reads in black and white. A check that did not run has a dashed line and says so. The time axis covers the sensor readings, not `duration_s`, because one odd record can stretch the log: the PX4 1.11.2 sample has 6.5 s of sensor data and one record at 1174 s. |
 | **Map** | folium draws the flight path, with a break where the 3D fix was lost, and one marker per fault position. Faults within about 1 m share a marker. A position that is missing, impossible or exactly 0, 0 is shown as "unknown" and left off the map. |
 
 **Map background:** the street pictures come from OpenStreetMap. Its server refuses pages opened straight from a file, because browsers then do not say where the request comes from (the "Referer" header; reported by users on the [OpenStreetMap forum](https://community.openstreetmap.org/t/using-osm-tiles-in-a-local-file/143222), read 2026-12-22). Through a web server, also a local one, the header is sent (checked in M5 with Chromium). The other common free source, CARTO, has needed a key since September 2026 ([CARTO docs](https://docs.carto.com/faqs/carto-basemaps)). Loading the pictures tells OpenStreetMap roughly where the drone flew, so `--no-map-background` leaves them out. Whether the pictures load from the hosted app is *(verify in M7)*.
 
 **Known limitations:** the map needs internet, because its JavaScript (Leaflet) is loaded from public servers. The timeline and the list work offline. If GPS messages pause, the path runs straight across the pause. When many faults are close together on the timeline, some number labels are left out; the list has them all.
+
+### 3.5 One-page PDF report (M6)
+
+`fla report LOG` runs the same checks and writes one A4 page with reportlab: source file and SHA-256 hash, the result of each check with its limits from `config.toml`, the faults with severity and reasons, the cross-check in one line, warnings, and limitations. It reuses the fault list and the headline of the HTML report.
+
+- **Always one page.** Everything except the fault list is measured first, and the fault list gets the room that is left. If the faults do not fit, the most severe ones are shown and the page says how many are missing. Long names, notes and warnings are cut and marked.
+- **Black and white.** Severity is a word on a shade of grey.
+- **Known limitations:** no map or timeline, only coordinates. The built-in fonts cover Western European letters; others are printed as codes.
 
 ## 4. Error handling
 
@@ -219,6 +236,7 @@ flight-log-analyzer/
 ├── src/flight_log_analyzer/
 │   ├── models.py          NormalizedFlight, Event, DetectorResult dataclasses
 │   ├── analysis.py        runs all checks; one crashing does not stop the others
+│   ├── provenance.py      SHA-256 hash of the source file
 │   ├── config/
 │   │   ├── config.toml    thresholds, retention, upload limit (every value has a comment)
 │   │   └── loader.py      loads config.toml into dataclasses
@@ -233,6 +251,7 @@ flight-log-analyzer/
 │   │   └── vibration_spike.py
 │   ├── report/
 │   │   ├── fault_list.py  events in time order, in plain words
+│   │   ├── explain.py     why each fault was flagged, in words
 │   │   ├── timeline.py    SVG drawing
 │   │   ├── map.py         folium
 │   │   ├── html.py        everything in one HTML file
