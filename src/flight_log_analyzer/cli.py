@@ -1,7 +1,8 @@
 """Command-line entry point.
 
 ``fla dump LOG`` prints what a log contains. ``fla analyze LOG`` runs the checks
-and writes the HTML report.
+and writes the HTML report. ``fla report LOG`` runs the same checks and writes the
+one-page PDF report.
 
 Exit codes: 0 = fine (warnings may still be printed), 1 = partial log, a check stopped
 with an error, or the cross-check found a mismatch or could not run, 2 = not a flight log, unreadable, or the report could not be written.
@@ -14,8 +15,8 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from .analysis import analyze_file
-from .config import load_config
+from .analysis import FlightAnalysis, analyze_file
+from .config import AppConfig, load_config
 from .models import STATUS_ERROR, STATUS_RAN
 from .parser import (
     FORMAT_ARDUPILOT,
@@ -25,7 +26,7 @@ from .parser import (
     px4,
     summarize_log,
 )
-from .report import build_html, explain_fault, explain_severity, fault_rows
+from .report import build_html, build_pdf, explain_fault, explain_severity, fault_rows
 from .report.fault_list import CHECK_NAMES
 from .report.html import headline
 
@@ -109,21 +110,20 @@ def parse_cells(text: str) -> int | dict[int, int]:
     return cells
 
 
-def _cmd_analyze(args: argparse.Namespace) -> int:
+def _run_checks(args: argparse.Namespace, config: AppConfig, out: Path) -> FlightAnalysis | None:
+    """Analyze the log and print the findings. Returns None, after printing why, if it could not be read."""
     path = Path(args.log)
-    out = Path(args.out) if args.out else Path(f"{path.stem}_report.html")
-    config = load_config()
     try:
         if out.exists() and path.exists() and out.samefile(path):
             print("Error: --out is the log itself; choose another file name.", file=sys.stderr)
-            return 2
+            return None
         analysis = analyze_file(path, config, args.cells)
     except FileNotFoundError:
         print(f"Error: file not found: {path}", file=sys.stderr)
-        return 2
+        return None
     except FlightLogError as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 2
+        return None
 
     flight, source, checked = analysis.flight, analysis.provenance, analysis.cross_check
     rows = fault_rows(analysis.results)
@@ -146,15 +146,51 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         for reason in explain_fault(row, flight.meta.source_format):
             print(f"       - {reason.comparison} ({reason.limit})")
         print(f"       - {explain_severity(row)}")
+    return analysis
+
+
+def _write_report(analysis: FlightAnalysis, out: Path, content: bytes) -> int:
+    """Write the report and return the exit code."""
     try:
-        out.write_text(build_html(analysis, path.name, map_background=not args.no_map_background), encoding="utf-8")
+        out.write_bytes(content)
     except OSError as exc:
         print(f"Error: could not write {out}: {exc.strerror}", file=sys.stderr)
         return 2
     print(f"Report written to {out}")
+    checked = analysis.cross_check
     failed = any(result.status == STATUS_ERROR for result in analysis.results)
     unverified = checked.status == STATUS_ERROR or checked.mismatches > 0
-    return 1 if flight.meta.partial or failed or unverified else 0
+    return 1 if analysis.flight.meta.partial or failed or unverified else 0
+
+
+def _cmd_analyze(args: argparse.Namespace) -> int:
+    path = Path(args.log)
+    out = Path(args.out) if args.out else Path(f"{path.stem}_report.html")
+    analysis = _run_checks(args, load_config(), out)
+    if analysis is None:
+        return 2
+    page = build_html(analysis, path.name, map_background=not args.no_map_background)
+    return _write_report(analysis, out, page.encode("utf-8"))
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    path = Path(args.log)
+    out = Path(args.out) if args.out else Path(f"{path.stem}_report.pdf")
+    config = load_config()
+    analysis = _run_checks(args, config, out)
+    if analysis is None:
+        return 2
+    return _write_report(analysis, out, build_pdf(analysis, config, path.name))
+
+
+def _add_log_options(command: argparse.ArgumentParser, suffix: str) -> None:
+    command.add_argument("log", help="path to an ArduPilot .bin or PX4 .ulg file")
+    command.add_argument("--out", help=f"report file to write (default: LOGNAME_report.{suffix} in the current folder)")
+    command.add_argument(
+        "--cells",
+        type=parse_cells,
+        help="battery cells in series, needed for ArduPilot logs: 4, or 1=6,2=12 for two batteries",
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -166,19 +202,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     dump.add_argument("--all", action="store_true", help="list every message type, not only the ones detectors use")
     dump.set_defaults(func=_cmd_dump)
     analyze = sub.add_parser("analyze", help="run the checks and write an HTML report")
-    analyze.add_argument("log", help="path to an ArduPilot .bin or PX4 .ulg file")
-    analyze.add_argument("--out", help="report file to write (default: LOGNAME_report.html in the current folder)")
-    analyze.add_argument(
-        "--cells",
-        type=parse_cells,
-        help="battery cells in series, needed for ArduPilot logs: 4, or 1=6,2=12 for two batteries",
-    )
+    _add_log_options(analyze, "html")
     analyze.add_argument(
         "--no-map-background",
         action="store_true",
         help="draw the map without street pictures, so no map server learns where the drone flew",
     )
     analyze.set_defaults(func=_cmd_analyze)
+    report = sub.add_parser("report", help="run the checks and write a one-page PDF report")
+    _add_log_options(report, "pdf")
+    report.set_defaults(func=_cmd_report)
     args = parser.parse_args(argv)
     return int(args.func(args))
 
