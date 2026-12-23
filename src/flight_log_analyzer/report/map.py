@@ -11,11 +11,10 @@ from html import escape
 
 import folium
 
-from ..models import FIX_TYPE_3D, NormalizedFlight
+from ..models import FIX_TYPE_3D, NormalizedFlight, worst_severity
 from .fault_list import FaultRow, is_usable_position
 from .timeline import SEVERITY_COLORS
 
-_SEVERITY_ORDER = ("low", "medium", "high")
 # Path points closer than this many decimals of a degree (about 0.1 m) are drawn once.
 _PATH_DECIMALS = 6
 # Faults this close together (about 1 m) share a marker, or the top one would hide the rest.
@@ -88,7 +87,7 @@ def build_map(flight: NormalizedFlight, rows: Sequence[FaultRow], background: bo
         ).add_to(drawn)  # fmt: skip
     for grouped in groups.values():
         first = grouped[0]
-        worst = max((r.event.severity for r in grouped), key=_SEVERITY_ORDER.index)
+        worst = worst_severity(r.event.severity for r in grouped)
         # One or two faults are named; a longer group shows the first and how many more.
         label = ", ".join(str(r.number) for r in grouped) if len(grouped) <= 2 else f"{first.number} +{len(grouped) - 1}"
         icon = folium.DivIcon(

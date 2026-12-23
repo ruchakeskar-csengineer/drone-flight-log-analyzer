@@ -3,8 +3,8 @@
 ``fla dump LOG`` prints what a log contains. ``fla analyze LOG`` runs the checks
 and writes the HTML report.
 
-Exit codes: 0 = fine (warnings may still be printed), 1 = partial log, or a check
-stopped with an error, 2 = not a flight log, unreadable, or the report could not be written.
+Exit codes: 0 = fine (warnings may still be printed), 1 = partial log, a check stopped
+with an error, or the cross-check found a mismatch or could not run, 2 = not a flight log, unreadable, or the report could not be written.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from .analysis import analyze_flight
+from .analysis import analyze_file
 from .config import load_config
 from .models import STATUS_ERROR, STATUS_RAN
 from .parser import (
@@ -22,11 +22,10 @@ from .parser import (
     FlightLogError,
     LogSummary,
     ardupilot,
-    load_flight,
     px4,
     summarize_log,
 )
-from .report import build_html, fault_rows
+from .report import build_html, explain_fault, explain_severity, fault_rows
 from .report.fault_list import CHECK_NAMES
 from .report.html import headline
 
@@ -118,7 +117,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         if out.exists() and path.exists() and out.samefile(path):
             print("Error: --out is the log itself; choose another file name.", file=sys.stderr)
             return 2
-        flight = load_flight(path, config.parser.gap_warning_s)
+        analysis = analyze_file(path, config, args.cells)
     except FileNotFoundError:
         print(f"Error: file not found: {path}", file=sys.stderr)
         return 2
@@ -126,9 +125,11 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    analysis = analyze_flight(flight, config, args.cells)
+    flight, source, checked = analysis.flight, analysis.provenance, analysis.cross_check
     rows = fault_rows(analysis.results)
     print(headline(analysis, rows))
+    print(f"{source.algorithm}: {source.digest}")
+    print(checked.summary)
     for warning in flight.meta.warnings:
         print(f"Warning: {warning}")
     for result in analysis.results:
@@ -142,6 +143,9 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
             f"{row.number:>3}. {event.start_s:8.1f} s  {event.duration_s:6.1f} s  {event.severity:<6}  "
             f"{row.check} in {event.flight_mode}. {row.description}"
         )
+        for reason in explain_fault(row, flight.meta.source_format):
+            print(f"       - {reason.comparison} ({reason.limit})")
+        print(f"       - {explain_severity(row)}")
     try:
         out.write_text(build_html(analysis, path.name, map_background=not args.no_map_background), encoding="utf-8")
     except OSError as exc:
@@ -149,7 +153,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         return 2
     print(f"Report written to {out}")
     failed = any(result.status == STATUS_ERROR for result in analysis.results)
-    return 1 if flight.meta.partial or failed else 0
+    unverified = checked.status == STATUS_ERROR or checked.mismatches > 0
+    return 1 if flight.meta.partial or failed or unverified else 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

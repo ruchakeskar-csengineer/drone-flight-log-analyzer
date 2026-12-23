@@ -15,8 +15,11 @@ from ..models import (
     STATUS_SKIPPED,
     DetectorResult,
     Event,
+    Evidence,
     GpsSample,
+    LoggedValue,
     NormalizedFlight,
+    SeverityReason,
 )
 
 DETECTOR_NAME = "gps_dropout"
@@ -26,12 +29,37 @@ REASON_SATS = "low_sats"
 REASON_BOTH = "both"
 
 
-def _severity(duration_s: float, cfg: GpsDropoutConfig) -> str:
+def _severity(duration_s: float, cfg: GpsDropoutConfig) -> tuple[str, SeverityReason]:
     if duration_s > cfg.severity_high_s:
-        return "high"
+        text = f"it lasted {duration_s:g} s, more than {cfg.severity_high_s:g} s"
+        return "high", SeverityReason(text, ("gps_dropout.severity_high_s",))
     if duration_s >= cfg.severity_medium_s:
-        return "medium"
-    return "low"
+        text = f"it lasted {duration_s:g} s, at least {cfg.severity_medium_s:g} s"
+        return "medium", SeverityReason(text, ("gps_dropout.severity_medium_s",))
+    text = f"it lasted {duration_s:g} s, less than {cfg.severity_medium_s:g} s"
+    return "low", SeverityReason(text, ("gps_dropout.severity_medium_s",))
+
+
+def _evidence(bad: list[GpsSample], end: GpsSample, duration_s: float, cfg: GpsDropoutConfig) -> tuple[Evidence, ...]:
+    """The comparisons behind one dropout, each at its worst reading."""
+    evidence = []
+    for what, name, limit, key in (
+        ("GPS fix type", "fix_type", cfg.min_fix_type, "min_fix_type"),
+        ("Satellites", "num_sats", cfg.min_sats, "min_sats"),
+    ):
+        failed = [s for s in bad if getattr(s, name) < limit]
+        if failed:
+            worst = min(failed, key=lambda s: getattr(s, name))
+            value = getattr(worst, name)
+            logged = (LoggedValue(f"gps.{name}", worst.t_raw_us, value),)
+            evidence.append(Evidence(what, value, "<", limit, f"gps_dropout.{key}", worst.t_s, logged=logged))
+    evidence.append(
+        Evidence(
+            "Duration", duration_s, ">=", cfg.min_duration_s, "gps_dropout.min_duration_s", bad[0].t_s, "s",
+            how=f"from the reading at {bad[0].t_s:.3f} s to the one at {end.t_s:.3f} s",
+        )
+    )  # fmt: skip
+    return tuple(evidence)
 
 
 def _build_event(
@@ -58,13 +86,14 @@ def _build_event(
         reason = REASON_FIX if fix_failed else REASON_SATS
 
     sats = [s.num_sats for s in bad if not math.isnan(s.num_sats)]
+    severity, severity_reason = _severity(duration_s, cfg)
     fixes = [s.fix_type for s in bad if not math.isnan(s.fix_type)]
     return Event(
         type=DETECTOR_NAME,
         start_s=start_s,
         end_s=end_s,
         duration_s=duration_s,
-        severity=_severity(duration_s, cfg),
+        severity=severity,
         lat_deg=last_good.lat_deg if last_good is not None else math.nan,
         lon_deg=last_good.lon_deg if last_good is not None else math.nan,
         flight_mode=flight.mode_at(start_s),
@@ -78,6 +107,8 @@ def _build_event(
             # False = the log ended first, so the real dropout may be longer.
             "recovered": recovered_at is not None,
         },
+        evidence=_evidence(bad, recovered_at or bad[-1], duration_s, cfg),
+        severity_reasons=(severity_reason,),
     )
 
 

@@ -2,7 +2,7 @@
 
 A Python tool that reads PX4 (`.ulg`) and ArduPilot (`.bin`) flight logs. The goal is to flag GPS dropouts, battery sag and vibration spikes, and produce a one-page PDF report. See [WHY.md](WHY.md), [HOW.md](HOW.md) and [ROADMAP.md](ROADMAP.md).
 
-**Status: milestone M5 (log readers, three checks, and an HTML report with fault list, timeline and map).** The PDF report and the web UI are not built yet. This is a portfolio project, not production software.
+**Status: milestone M5 (log readers, three checks, and an HTML report with fault list, timeline and map), plus file hash, severity settings, reasons for each fault, and a cross-check.** The PDF report and the web UI are not built yet. This is a portfolio project, not production software.
 
 ## Setup
 
@@ -25,11 +25,20 @@ fla analyze flight.bin --cells 4   # ArduPilot: enter the battery cells in serie
 
 If the terminal cannot find `fla`, use `python -m flight_log_analyzer.cli` instead.
 
-`fla analyze` prints the faults and writes one HTML file with the checks, a timeline, the fault list and a map. For two different batteries use `--cells 1=6,2=12`. Without a cell count the battery check is skipped, and the report says so. Exit code 0 = fine, 1 = partial log or a check stopped with an error, 2 = the log could not be read or the report could not be written.
+`fla analyze` prints the faults and writes one HTML file with the checks, a timeline, the fault list and a map. For two different batteries use `--cells 1=6,2=12`. Without a cell count the battery check is skipped, and the report says so. Exit code 0 = fine, 1 = partial log, a check stopped with an error, or the cross-check found a mismatch or could not run, 2 = the log could not be read or the report could not be written.
 
 **Map background.** The map needs internet. OpenStreetMap refuses its street pictures to pages opened straight from a file, so you see the path and markers on grey. To see the streets, run `python -m http.server --bind 127.0.0.1` in the report's folder and open `http://localhost:8000/flight_report.html`.
 
 **Privacy.** The street pictures tell OpenStreetMap roughly where the drone flew. Use `--no-map-background` to leave them out.
+
+### What the report tells you about itself
+
+- **Source file and hash.** The report names the file, its size and its SHA-256 hash, a fingerprint that changes if one byte of the file changes. Check it yourself with `sha256sum flight.bin` (Windows: `certutil -hashfile flight.bin SHA256`). It shows which file the report was made from. It does not show who made the log or whether it was edited before.
+- **Severity.** Each fault is low, medium or high. Which finding gives which level is set in `config.toml`. If several apply, the worst counts. The idea of grading log findings by severity comes from [DroLoVe](https://doi.org/10.1109/ACCESS.2024.3396926), which does it with a trained model on DJI log messages. We use fixed rules.
+- **Why each fault was flagged (rule-based explainability).** For every fault the report lists each comparison: the measured value, the limit, the name of the setting, and the reading in the log with its timestamp. There is no machine learning here, so there is no model to interpret: the reasons are the numbers the check itself used.
+- **Cross-check.** The log is read a second time with pymavlink or pyulog alone, and every GPS, battery and vibration reading the checks used is compared. A mismatch is shown at the top of the report. On the three sample logs there are none (128, 5,446 and 33,935 values).
+
+**What the cross-check does not prove.** Our readers use the same two libraries, so a bug inside them stays hidden. The libraries do not look for faults, so it says nothing about whether the rules are right. Flight mode names and the vibration we compute for PX4 are not covered.
 
 ```bash
 fla dump tests/data/px4_1.11.2_sample_log_small.ulg      # messages the detectors will use

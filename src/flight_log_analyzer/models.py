@@ -7,7 +7,7 @@ fake 0 would look like a real reading.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -16,6 +16,8 @@ STATUS_SKIPPED = "skipped"
 STATUS_ERROR = "error"
 
 UNKNOWN_MODE = "unknown"
+
+SEVERITY_LEVELS = ("low", "medium", "high")  # mildest first; config.toml picks which one a rule gives
 
 # What the number means in both formats (HOW.md 2.2), not a tunable threshold.
 FIX_TYPE_3D = 3
@@ -94,6 +96,11 @@ class AccelSeries:
     y: Sequence[float]
     z: Sequence[float]
     clipped: Sequence[int] | None = None
+    start_us: int = 0  # raw log time of t_s = 0
+
+    def raw_us(self, index: int) -> int:
+        """Return the raw log time of one reading, in microseconds."""
+        return self.start_us + round(self.t_s[index] * 1e6)
 
 
 @dataclass(frozen=True)
@@ -136,8 +143,58 @@ class NormalizedFlight:
 
 
 @dataclass(frozen=True)
+class LoggedValue:
+    """Points to one reading in the log: which value, whose, when, and what we read.
+
+    ``field`` is our own name, such as "gps.num_sats" (HOW.md 2.2). ``instance`` is the
+    battery or IMU number, counted from 1. The cross-check looks the same reading up again.
+    """
+
+    field: str
+    t_raw_us: int
+    value: float
+    instance: int = 1
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """One comparison that led to an event: ``measured`` ``comparison`` ``limit``.
+
+    The detector records it from the same numbers it decided with, so the report
+    shows the real reason and not a story made up afterwards.
+    """
+
+    what: str
+    measured: float
+    comparison: str  # "<", "<=", ">", ">="
+    limit: float
+    config_key: str  # where the limit is set, or "" if it is part of the rule itself
+    t_s: float
+    unit: str = ""
+    logged: tuple[LoggedValue, ...] = ()  # empty when the value is computed from many readings
+    how: str = ""  # how ``measured`` was worked out, if it is not simply one reading
+
+
+@dataclass(frozen=True)
+class SeverityReason:
+    """Why an event got its severity, and the config.toml settings that decide it."""
+
+    text: str
+    config_keys: tuple[str, ...]
+
+
+def worst_severity(levels: Iterable[str]) -> str:
+    """Return the most serious of these severity levels."""
+    return max(levels, key=SEVERITY_LEVELS.index)
+
+
+@dataclass(frozen=True)
 class Event:
-    """One detected fault. ``details`` holds values specific to the detector."""
+    """One detected fault. ``details`` holds values specific to the detector.
+
+    ``evidence`` and ``severity_reasons`` explain it: the comparisons that were true,
+    with their limits from config.toml.
+    """
 
     type: str
     start_s: float
@@ -148,6 +205,8 @@ class Event:
     lon_deg: float
     flight_mode: str
     details: dict[str, Any] = field(default_factory=dict)
+    evidence: tuple[Evidence, ...] = ()
+    severity_reasons: tuple[SeverityReason, ...] = ()
 
 
 @dataclass(frozen=True)

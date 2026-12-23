@@ -53,7 +53,7 @@ def _sorted_accel(accel: AccelSeries | None) -> AccelSeries | None:
         return [column[i] for i in order]
 
     clipped = None if accel.clipped is None else pick(accel.clipped)
-    return AccelSeries(pick(accel.t_s), pick(accel.x), pick(accel.y), pick(accel.z), clipped)
+    return AccelSeries(pick(accel.t_s), pick(accel.x), pick(accel.y), pick(accel.z), clipped, accel.start_us)
 
 
 def build_flight(

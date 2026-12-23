@@ -12,6 +12,10 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, TypeVar
 
+from ..models import SEVERITY_LEVELS
+
+Severity = str  # one of SEVERITY_LEVELS; checked when the file is loaded
+
 
 class ConfigError(ValueError):
     """Raised when config.toml is missing a value, has an unknown key, or a bad type."""
@@ -46,6 +50,9 @@ class BatterySagConfig:
     min_duration_s: float
     sag_drop_cell_v: float
     sag_window_s: float
+    severity_critical: Severity
+    severity_low_voltage: Severity
+    severity_sag_drop: Severity
 
 
 @dataclass(frozen=True)
@@ -59,6 +66,16 @@ class VibrationConfig:
     px4_highpass_hz: float
     px4_rms_window_s: float
     px4_min_rate_hz: float
+    severity_vibration: Severity
+    severity_strong: Severity
+    severity_clipping: Severity
+
+
+@dataclass(frozen=True)
+class CrossCheckConfig:
+    """Settings for comparing our readings with pymavlink or pyulog."""
+
+    relative_tolerance: float
 
 
 @dataclass(frozen=True)
@@ -90,6 +107,7 @@ class AppConfig:
     gps_dropout: GpsDropoutConfig
     battery_sag: BatterySagConfig
     vibration: VibrationConfig
+    cross_check: CrossCheckConfig
     storage: StorageConfig
     upload: UploadConfig
     report: ReportConfig
@@ -114,13 +132,15 @@ def _build_section(cls: type[_T], section: str, raw: dict[str, Any]) -> _T:
             raise ConfigError(f"[{section}] {name} must be a {type_name}, got a boolean")
         if type_name == "float" and isinstance(value, int):
             value = float(value)  # allow "30" where 30.0 is meant
-        python_type = {"int": int, "float": float, "str": str}[str(type_name)]
+        python_type = {"int": int, "float": float, "str": str, "Severity": str}[str(type_name)]
         if not isinstance(value, python_type):
             raise ConfigError(
                 f"[{section}] {name} must be a {type_name}, got {type(value).__name__}"
             )
         if python_type in (int, float) and value < 0:
             raise ConfigError(f"[{section}] {name} must not be negative, got {value}")
+        if type_name == "Severity" and value not in SEVERITY_LEVELS:
+            raise ConfigError(f"[{section}] {name} must be one of {', '.join(SEVERITY_LEVELS)}, got {value!r}")
         values[name] = value
     return cls(**values)
 
@@ -153,6 +173,7 @@ def load_config(path: Path | str | None = None) -> AppConfig:
         "gps_dropout": GpsDropoutConfig,
         "battery_sag": BatterySagConfig,
         "vibration": VibrationConfig,
+        "cross_check": CrossCheckConfig,
         "storage": StorageConfig,
         "upload": UploadConfig,
         "report": ReportConfig,

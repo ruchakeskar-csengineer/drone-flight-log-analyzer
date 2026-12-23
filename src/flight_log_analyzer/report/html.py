@@ -7,6 +7,7 @@ from html import escape
 
 from ..analysis import FlightAnalysis
 from ..models import STATUS_RAN
+from .explain import explain_fault, explain_severity
 from .fault_list import CHECK_NAMES, FaultRow, fault_rows
 from .map import build_map
 from .timeline import SEVERITY_COLORS, build_timeline, flight_span
@@ -19,6 +20,9 @@ h1 { font-size: 24px; margin: 0 0 4px; overflow-wrap: anywhere; } h2 { font-size
 table { border-collapse: collapse; width: 100%; } th, td { text-align: left; vertical-align: top; padding: 6px 10px 6px 0; border-bottom: 1px solid #e7e7e7; }
 th { font-weight: 600; } .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
+.group td { background: #f5f5f5; font-weight: 600; }
+.hash { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+.alert { border: 2px solid #dc3c3d; padding: 8px 12px; }
 iframe { width: 100%; height: 460px; border: 1px solid #c2c2c2; }
 """
 
@@ -55,6 +59,56 @@ def _faults_table(rows: Sequence[FaultRow]) -> str:
     return f"<table><tr>{''.join(f'<th>{h}</th>' for h in heads)}</tr>{body}</table>"
 
 
+def _provenance(analysis: FlightAnalysis) -> str:
+    source = analysis.provenance
+    if source is None:
+        return '<p class="muted">Source file unknown: this flight was not read from a file.</p>'
+    return (
+        f'<p class="muted">{escape(source.line)}<br>'
+        f'{escape(source.algorithm)}: <span class="hash">{escape(source.digest)}</span></p>'
+    )
+
+
+def _reasons_table(analysis: FlightAnalysis, rows: Sequence[FaultRow]) -> str:
+    body = []
+    for r in rows:
+        title = f"{r.number}. {r.check}, {r.event.start_s:.1f} s. {explain_severity(r)}"
+        body.append(f'<tr class="group"><td colspan="3">{escape(title)}</td></tr>')
+        for reason in explain_fault(r, analysis.flight.meta.source_format):
+            cells = (reason.comparison, reason.limit, reason.reading)
+            body.append(f"<tr>{''.join(f'<td>{escape(c)}</td>' for c in cells)}</tr>")
+    heads = ("Measured value and limit", "Setting in config.toml", "Where in the log")
+    return f"<table><tr>{''.join(f'<th>{h}</th>' for h in heads)}</tr>{''.join(body)}</table>"
+
+
+def _cross_check_section(analysis: FlightAnalysis) -> str:
+    check = analysis.cross_check
+    if check is None:
+        return "<p>Not run: this flight was not read from a file.</p>"
+    parts = [f"<p><b>{escape(check.summary)}</b></p>"]
+    if check.fields:
+        body = "".join(
+            f"<tr><td>{escape(f.log_name)}</td><td>{escape(f.field)}</td><td class=\"num\">{f.instance}</td>"
+            f'<td class="num">{f.our_rows:,}</td><td class="num">{f.library_rows:,}</td>'
+            f'<td class="num">{f.left_out:,}</td><td>{f.mismatches:,} {escape(f.first_mismatch)}</td></tr>'
+            for f in check.fields
+        )
+        heads = ("In the log", "Our name", "No.", "Our rows", "Library rows", "Marked as no reading", "Mismatches")
+        parts.append(
+            f'<div class="scroll"><table><tr>{"".join(f"<th>{h}</th>" for h in heads)}</tr>{body}</table></div>'
+        )
+    if check.fault_mismatches:
+        parts.append(f"<ul>{''.join(f'<li>{escape(m)}</li>' for m in check.fault_mismatches)}</ul>")
+    parts.append(
+        '<p class="muted">The log was read a second time with the library alone and compared with the readings the '
+        "checks used. This finds mistakes in how we read the log. It cannot find a bug in the library itself, because "
+        "we use it too, and it says nothing about whether the detector rules are right: the library does not look for "
+        "faults. Flight mode names and vibration levels we compute ourselves (PX4) are not covered. "
+        "“Marked as no reading” counts values such as 0 V that mean “unknown”.</p>"
+    )
+    return "".join(parts)
+
+
 def _map_section(analysis: FlightAnalysis, rows: Sequence[FaultRow], background: bool) -> str:
     drawn = build_map(analysis.flight, rows, background)
     if drawn is None:
@@ -84,8 +138,12 @@ def build_html(analysis: FlightAnalysis, log_name: str, map_background: bool = T
     parts = [
         f"<h1>{escape(log_name)}</h1>",
         f'<p class="muted">{escape(", ".join(facts))}</p>',
+        _provenance(analysis),
         f"<p><b>{escape(headline(analysis, rows))}</b></p>",
     ]
+    checked = analysis.cross_check
+    if checked is not None and (checked.mismatches or checked.status != STATUS_RAN):
+        parts.append(f'<p class="alert">{escape(checked.summary)}</p>')
     if meta.warnings:
         items = "".join(f"<li>{escape(w)}</li>" for w in meta.warnings)
         parts.append(f"<h2>Warnings about this log</h2><ul>{items}</ul>")
@@ -97,7 +155,14 @@ def build_html(analysis: FlightAnalysis, log_name: str, map_background: bool = T
         )
     if rows:
         parts.append(f'<h2>Fault list</h2><div class="scroll">{_faults_table(rows)}</div>')
+        parts.append(
+            '<h2>Why each fault was flagged</h2><p class="muted">Every line is a comparison the check made and found '
+            "true. If two rules fired, either one was enough. The checks are fixed rules, not machine learning. "
+            "µs is the log's own time, in microseconds.</p>"
+            f'<div class="scroll">{_reasons_table(analysis, rows)}</div>'
+        )
     parts.append(f"<h2>Map</h2>{_map_section(analysis, rows, map_background)}")
+    parts.append(f"<h2>Cross-check</h2>{_cross_check_section(analysis)}")
     parts.append('<p class="muted">Faults are flags to review, not verdicts on the cause.</p>')
     return (
         '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
