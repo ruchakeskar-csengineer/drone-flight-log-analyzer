@@ -13,6 +13,7 @@ from typing import Any
 
 STATUS_RAN = "ran"
 STATUS_SKIPPED = "skipped"
+STATUS_ERROR = "error"
 
 UNKNOWN_MODE = "unknown"
 
@@ -22,13 +23,17 @@ FIX_TYPE_3D = 3
 
 @dataclass(frozen=True)
 class FlightMeta:
-    """Facts about the log itself. ``warnings`` lists anything odd or left out."""
+    """Facts about the log itself. ``warnings`` lists anything odd or left out.
+
+    ``partial`` is True when the file was cut off or damaged.
+    """
 
     source_format: str
     firmware: str
     hardware: str | None
     duration_s: float
     warnings: tuple[str, ...] = ()
+    partial: bool = False
 
 
 @dataclass(frozen=True)
@@ -148,6 +153,8 @@ class Event:
 @dataclass(frozen=True)
 class DetectorResult:
     """What a detector returns. ``skipped`` means the check did NOT run, never "no faults".
+
+    ``error`` means the detector itself failed (analysis.py); that is not a pass either.
 
     ``notes`` says what was left out of a check that did run. The report must show them.
     """

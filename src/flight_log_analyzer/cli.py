@@ -1,7 +1,10 @@
-"""Command-line entry point: ``fla dump LOG`` prints what a log contains.
+"""Command-line entry point.
 
-Exit codes: 0 = read fine (warnings may still be printed), 1 = partial log,
-2 = not a flight log or unreadable.
+``fla dump LOG`` prints what a log contains. ``fla analyze LOG`` runs the checks
+and writes the HTML report.
+
+Exit codes: 0 = fine (warnings may still be printed), 1 = partial log, or a check
+stopped with an error, 2 = not a flight log, unreadable, or the report could not be written.
 """
 
 from __future__ import annotations
@@ -11,14 +14,21 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from .analysis import analyze_flight
+from .config import load_config
+from .models import STATUS_ERROR, STATUS_RAN
 from .parser import (
     FORMAT_ARDUPILOT,
     FlightLogError,
     LogSummary,
     ardupilot,
+    load_flight,
     px4,
     summarize_log,
 )
+from .report import build_html, fault_rows
+from .report.fault_list import CHECK_NAMES
+from .report.html import headline
 
 
 def _fmt_t(value: float | None) -> str:
@@ -84,6 +94,64 @@ def _cmd_dump(args: argparse.Namespace) -> int:
     return 1 if summary.partial else 0
 
 
+def parse_cells(text: str) -> int | dict[int, int]:
+    """Read ``--cells``: "4" for every battery, or "1=6,2=12" for battery 1 and battery 2."""
+    try:
+        if "=" not in text:
+            cells: int | dict[int, int] = int(text)
+            counts = [cells]
+        else:
+            cells = {int(k): int(v) for k, v in (pair.split("=") for pair in text.split(","))}
+            counts = list(cells.values())
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a cell count; use 4, or 1=6,2=12") from None
+    if min(counts) < 1:
+        raise argparse.ArgumentTypeError("a cell count must be 1 or more")
+    return cells
+
+
+def _cmd_analyze(args: argparse.Namespace) -> int:
+    path = Path(args.log)
+    out = Path(args.out) if args.out else Path(f"{path.stem}_report.html")
+    config = load_config()
+    try:
+        if out.exists() and path.exists() and out.samefile(path):
+            print("Error: --out is the log itself; choose another file name.", file=sys.stderr)
+            return 2
+        flight = load_flight(path, config.parser.gap_warning_s)
+    except FileNotFoundError:
+        print(f"Error: file not found: {path}", file=sys.stderr)
+        return 2
+    except FlightLogError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    analysis = analyze_flight(flight, config, args.cells)
+    rows = fault_rows(analysis.results)
+    print(headline(analysis, rows))
+    for warning in flight.meta.warnings:
+        print(f"Warning: {warning}")
+    for result in analysis.results:
+        if result.status != STATUS_RAN:
+            print(f"{CHECK_NAMES[result.detector]} not run ({result.status}): {result.reason}")
+        for note in result.notes:
+            print(f"{CHECK_NAMES[result.detector]} note: {note}")
+    for row in rows:
+        event = row.event
+        print(
+            f"{row.number:>3}. {event.start_s:8.1f} s  {event.duration_s:6.1f} s  {event.severity:<6}  "
+            f"{row.check} in {event.flight_mode}. {row.description}"
+        )
+    try:
+        out.write_text(build_html(analysis, path.name, map_background=not args.no_map_background), encoding="utf-8")
+    except OSError as exc:
+        print(f"Error: could not write {out}: {exc.strerror}", file=sys.stderr)
+        return 2
+    print(f"Report written to {out}")
+    failed = any(result.status == STATUS_ERROR for result in analysis.results)
+    return 1 if flight.meta.partial or failed else 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse command-line arguments and run the chosen command."""
     parser = argparse.ArgumentParser(prog="fla", description="Drone flight-log analyzer")
@@ -92,6 +160,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     dump.add_argument("log", help="path to an ArduPilot .bin or PX4 .ulg file")
     dump.add_argument("--all", action="store_true", help="list every message type, not only the ones detectors use")
     dump.set_defaults(func=_cmd_dump)
+    analyze = sub.add_parser("analyze", help="run the checks and write an HTML report")
+    analyze.add_argument("log", help="path to an ArduPilot .bin or PX4 .ulg file")
+    analyze.add_argument("--out", help="report file to write (default: LOGNAME_report.html in the current folder)")
+    analyze.add_argument(
+        "--cells",
+        type=parse_cells,
+        help="battery cells in series, needed for ArduPilot logs: 4, or 1=6,2=12 for two batteries",
+    )
+    analyze.add_argument(
+        "--no-map-background",
+        action="store_true",
+        help="draw the map without street pictures, so no map server learns where the drone flew",
+    )
+    analyze.set_defaults(func=_cmd_analyze)
     args = parser.parse_args(argv)
     return int(args.func(args))
 

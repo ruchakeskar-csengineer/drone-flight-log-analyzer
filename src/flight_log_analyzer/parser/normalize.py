@@ -82,6 +82,7 @@ def build_flight(
         hardware=summary.hardware,
         duration_s=summary.duration_s,
         warnings=tuple(warnings),
+        partial=summary.partial,
     )
     return NormalizedFlight(
         meta=meta,

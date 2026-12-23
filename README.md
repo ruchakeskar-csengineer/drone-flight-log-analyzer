@@ -2,7 +2,7 @@
 
 A Python tool that reads PX4 (`.ulg`) and ArduPilot (`.bin`) flight logs. The goal is to flag GPS dropouts, battery sag and vibration spikes, and produce a one-page PDF report. See [WHY.md](WHY.md), [HOW.md](HOW.md) and [ROADMAP.md](ROADMAP.md).
 
-**Status: milestone M4 (log readers and the GPS, battery and vibration detectors).** The report and the web UI are not built yet. This is a portfolio project, not production software.
+**Status: milestone M5 (log readers, three checks, and an HTML report with fault list, timeline and map).** The PDF report and the web UI are not built yet. This is a portfolio project, not production software.
 
 ## Setup
 
@@ -19,13 +19,26 @@ pytest
 ## Usage
 
 ```bash
+fla analyze flight.ulg             # run all checks, write flight_report.html
+fla analyze flight.bin --cells 4   # ArduPilot: enter the battery cells in series (4 for a "4S" pack)
+```
+
+If the terminal cannot find `fla`, use `python -m flight_log_analyzer.cli` instead.
+
+`fla analyze` prints the faults and writes one HTML file with the checks, a timeline, the fault list and a map. For two different batteries use `--cells 1=6,2=12`. Without a cell count the battery check is skipped, and the report says so. Exit code 0 = fine, 1 = partial log or a check stopped with an error, 2 = the log could not be read or the report could not be written.
+
+**Map background.** The map needs internet. OpenStreetMap refuses its street pictures to pages opened straight from a file, so you see the path and markers on grey. To see the streets, run `python -m http.server --bind 127.0.0.1` in the report's folder and open `http://localhost:8000/flight_report.html`.
+
+**Privacy.** The street pictures tell OpenStreetMap roughly where the drone flew. Use `--no-map-background` to leave them out.
+
+```bash
 fla dump tests/data/px4_1.11.2_sample_log_small.ulg      # messages the detectors will use
 fla dump --all tests/data/ardupilot_plane_3.8.2_test.bin # every message type in the log
 ```
 
 `fla dump` prints the firmware, the duration, and for each message its count, first and last time (seconds from the start of the log) and field names. Exit code 0 = read fine, 1 = partial (cut-off) log, 2 = not a flight log.
 
-### GPS dropout check (Python only for now)
+### GPS dropout check
 
 ```python
 from flight_log_analyzer.config import load_config
@@ -44,7 +57,7 @@ for event in result.events:
 - **Does not check:** position jumps or spoofing, GPS accuracy (HDOP), a second GPS receiver, or whether the dropout affected the flight. If GPS messages stop completely, you get a warning, not an event.
 - `skipped` means the check could not run. It never means "no faults".
 
-### Battery sag check (Python only for now)
+### Battery sag check
 
 ```python
 from flight_log_analyzer.detectors import detect_battery_sag
@@ -61,7 +74,7 @@ print(result.status, result.reason, result.notes)
 - If the log and the entered cell count disagree, the log is used and `notes` says so.
 - Read `notes`: without current data only the low-voltage rule runs, and the notes say so.
 
-### Vibration check (Python only for now)
+### Vibration check
 
 ```python
 from flight_log_analyzer.detectors import detect_vibration_spike
@@ -85,9 +98,11 @@ Stored in `tests/data/`. Sources, commits and licenses are in [tests/data/README
 
 All thresholds live in [`src/flight_log_analyzer/config/config.toml`](src/flight_log_analyzer/config/config.toml), each with a comment giving its source. A test fails if a value has no comment.
 
-## Known limitations (M4)
+## Known limitations (M5)
 
-- Only the log readers and the three checks are built. The timeline, map, PDF report, web UI, storage and sign-in are not built yet (milestones M5 to M8).
+- The PDF report, web UI, storage and sign-in are not built yet (milestones M6 to M8).
+- **The report has not been tried on a real flight with faults.** The two real sample logs give a report with no faults. Fault bars and map markers were checked on synthetic flights, and the simulator log shows one fault without a position.
+- If GPS messages pause, the path on the map runs straight across the pause.
 - **The GPS check has not been proven on a real dropout.** It was tested on synthetic flights and on a real PX4 log with a fault written into it. The two real sample logs contain no dropout, and together they hold under 8 s of data.
 - GPS readings come about every 0.2 s, so faults of 1 to 2 s are sometimes missed or measured with more than 10% error. The receiver's normal start-up search is reported as a dropout if it is in the log.
 - **The battery check has not been proven on a real sag.** It was tested on synthetic flights and on a real PX4 log with a fault written into it. The real sample logs contain no sag. About half of the sags of 1 to 2 s are missed, because the low-voltage rule needs 2 s.

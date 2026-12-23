@@ -60,11 +60,11 @@ Goal: print the messages the detectors need, from one real log of each format.
 ### M5: Timeline, fault list, and map (3 days)
 
 **Done when:**
-- [ ] A timeline shows all GPS, battery, and vibration events on one time axis, with one row (lane) per detector
-- [ ] A fault list (table) shows every event with time, duration, severity, flight mode, and location **(v0.2)**
-- [ ] A folium map shows each event at its last known position, and clicking a marker shows its details. The map is part of the first version, not a later phase. **(v0.2)**
-- [ ] The timeline and map are exported as one HTML file
-- [ ] Checked by eye on both real logs. Any position that is clearly wrong is a bug.
+- [x] A timeline shows all GPS, battery, and vibration events on one time axis, with one row (lane) per detector
+- [x] A fault list (table) shows every event with time, duration, severity, flight mode, and location **(v0.2)**
+- [x] A folium map shows each event at its last known position, and clicking a marker shows its details. The map is part of the first version, not a later phase. **(v0.2)**
+- [x] The timeline and map are exported as one HTML file: `fla analyze flight.bin`
+- [x] Checked by eye on both real logs. Any position that is clearly wrong is a bug. Result: the positions are plausible (ArduPilot sample near Canberra, PX4 sample in Trondheim), but the check was made without the street background, and neither real log contains a fault, so fault markers were only seen on synthetic flights
 
 ### M6: One-page PDF report (3 days)
 
