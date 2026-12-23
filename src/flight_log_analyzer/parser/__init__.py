@@ -17,6 +17,7 @@ from .common import (
     NotAFlightLogError,
     detect_format,
 )
+from .cross_check import CrossCheck, FieldCheck, cross_check, log_name
 
 
 def summarize_log(path: Path | str) -> LogSummary:
@@ -52,15 +53,19 @@ def load_flight(path: Path | str, gap_warning_s: float) -> NormalizedFlight:
 
 
 __all__ = [
+    "CrossCheck",
     "FORMAT_ARDUPILOT",
     "FORMAT_PX4",
+    "FieldCheck",
     "FlightLogError",
     "LogSummary",
     "MessageSummary",
     "NotAFlightLogError",
     "ardupilot",
+    "cross_check",
     "detect_format",
     "load_flight",
+    "log_name",
     "px4",
     "summarize_log",
 ]

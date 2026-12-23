@@ -242,6 +242,7 @@ def _accel_series(data: dict[str, Any], start_us: int) -> AccelSeries:
         array("d", ((int(t) - start_us) / 1e6 for t in data["timestamp"])),
         *(array("d", data[f"accelerometer_m_s2[{i}]"].tolist()) for i in range(3)),
         clipped=None if clipping is None else array("b", (int(bits) != 0 for bits in clipping)),
+        start_us=start_us,
     )
 
 

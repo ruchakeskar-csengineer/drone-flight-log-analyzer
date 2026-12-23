@@ -57,6 +57,13 @@ sag_drop_cell_v = 0.3
 # HOW.md 3.2 Rule B: how far back to look for the voltage before the drop. A starting
 # guess, to verify: long enough for a throttle change, short enough to ignore discharge.
 sag_window_s = 2.0
+# HOW.md 3.2: severity (low, medium or high) for each finding. If several apply, the worst counts.
+# "critical" = below critical_cell_v: high, because ArduPilot's guide calls 3.3 V the minimum.
+severity_critical = "high"
+# "low voltage" = Rule A: medium, because the pack is near empty but not yet below its minimum.
+severity_low_voltage = "medium"
+# "sag drop" = Rule B alone: low, because a hard climb with a healthy pack can also cause it.
+severity_sag_drop = "low"
 
 [vibration]
 # HOW.md 3.3: vibration at or above this on any axis is flagged. Source: ArduPilot's guide,
@@ -83,6 +90,21 @@ px4_rms_window_s = 0.25
 # skipped. Project choice (to verify): the sample logs have 200 and 250, and at 100
 # only shaking up to 50 Hz can be seen at all.
 px4_min_rate_hz = 100.0
+# HOW.md 3.3: severity (low, medium or high) for each finding. If several apply, the worst counts.
+# "vibration" = at or above threshold_m_s2: medium, because ArduPilot's guide says levels
+# between 30 and 60 may cause problems.
+severity_vibration = "medium"
+# "strong" = above high_m_s2: high, because the guide says it nearly always causes problems.
+severity_strong = "high"
+# "clipping" = the sensor hit its limit: high, because readings were lost. Project choice (to
+# verify): ArduPilot's guide is milder and says under 100 clips in a flight are likely fine.
+severity_clipping = "high"
+
+[cross_check]
+# The report compares our readings with what pymavlink or pyulog gives for the same log. Values
+# further apart than this fraction are a mismatch. Rationale: both sides are 64-bit numbers, so
+# only rounding (about 1e-16) may differ; this leaves room for that and nothing else.
+relative_tolerance = 1e-9
 
 [storage]
 # Owner decision 2026-12-20 (HOW.md 7.2): keep reports until deleted. 0 = never auto-delete.
